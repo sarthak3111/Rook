@@ -1,6 +1,6 @@
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
-import { ROOK_SERVER_CONFIG } from "../config.js";
+import { ROOK_SERVER_CONFIG, StorageUnavailableError } from "../config.js";
 import type { ActivityRecord, StructuredAttackEvidence } from "../types/api.js";
 
 const EVIDENCE_FILE = path.join(ROOK_SERVER_CONFIG.dataDir, "attack-evidence.json");
@@ -17,13 +17,26 @@ function loadJsonArray<T>(filePath: string): T[] {
 }
 
 function saveJsonArray<T>(filePath: string, items: T[]): void {
-  mkdirSync(ROOK_SERVER_CONFIG.dataDir, { recursive: true, mode: 0o700 });
-  const tmpPath = `${filePath}.${process.pid}.tmp`;
-  writeFileSync(tmpPath, JSON.stringify(items.slice(0, 200), null, 2), {
-    encoding: "utf8",
-    mode: 0o600,
-  });
-  renameSync(tmpPath, filePath);
+  const tmpPath = `${filePath}.${process.pid}.${Date.now()}.tmp`;
+  try {
+    mkdirSync(ROOK_SERVER_CONFIG.dataDir, { recursive: true, mode: 0o700 });
+    writeFileSync(tmpPath, JSON.stringify(items.slice(0, 200), null, 2), {
+      encoding: "utf8",
+      mode: 0o600,
+    });
+    renameSync(tmpPath, filePath);
+  } catch {
+    try {
+      if (existsSync(tmpPath)) {
+        rmSync(tmpPath, { force: true });
+      }
+    } catch {
+      // Ignore temp cleanup failure
+    }
+    throw new StorageUnavailableError(
+      "Runtime evidence storage is unavailable or not writable."
+    );
+  }
 }
 
 export function formatShortDate(iso: string): string {

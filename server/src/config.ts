@@ -1,4 +1,12 @@
-import { existsSync } from "node:fs";
+import {
+  accessSync,
+  constants as fsConstants,
+  existsSync,
+  mkdirSync,
+  statSync,
+  unlinkSync,
+  writeFileSync,
+} from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import dotenv from "dotenv";
@@ -49,6 +57,315 @@ if (
   );
 }
 
+/**
+ * Strictly parses an optional positive safe-integer environment variable.
+ * - Undefined returns the documented fallback.
+ * - Any explicitly provided empty/whitespace, non-integer, decimal, zero,
+ *   negative, trailing-character, or unsafe-integer value fails startup clearly.
+ */
+export function parsePositiveIntEnv(
+  name: string,
+  fallback: number,
+  raw: string | undefined = process.env[name]
+): number {
+  if (raw === undefined) return fallback;
+  const trimmed = raw.trim();
+  if (!trimmed || !/^\d+$/.test(trimmed)) {
+    throw new Error(`Invalid ${name} value "${raw}": must be a positive safe integer.`);
+  }
+  const parsed = Number(trimmed);
+  if (!Number.isSafeInteger(parsed) || parsed <= 0) {
+    throw new Error(`Invalid ${name} value "${raw}": must be a positive safe integer.`);
+  }
+  return parsed;
+}
+
+const DEFAULT_DEV_CORS_ORIGINS = ["http://localhost:5173", "http://127.0.0.1:5173"];
+const ALLOWED_TRUST_PROXY_PRESETS = new Set(["loopback", "linklocal", "uniquelocal"]);
+
+/**
+ * Validates server listening port using precedence:
+ * 1) PORT (platform-injected by Render / Railway)
+ * 2) ROOK_PORT (project fallback)
+ * 3) 4000 (default)
+ */
+export function parsePortValue(portRaw?: string, rookPortRaw?: string): number {
+  const trimmedPort = portRaw?.trim();
+  const trimmedRookPort = rookPortRaw?.trim();
+  const candidate = trimmedPort
+    ? { name: "PORT", value: trimmedPort }
+    : trimmedRookPort
+      ? { name: "ROOK_PORT", value: trimmedRookPort }
+      : null;
+
+  if (!candidate) return 4000;
+
+  if (!/^\d+$/.test(candidate.value)) {
+    throw new Error(
+      `Invalid ${candidate.name} value "${candidate.value}": must be an integer between 1 and 65535.`
+    );
+  }
+  const port = Number.parseInt(candidate.value, 10);
+  if (!Number.isSafeInteger(port) || port < 1 || port > 65535) {
+    throw new Error(
+      `Invalid ${candidate.name} value "${candidate.value}": must be an integer between 1 and 65535.`
+    );
+  }
+  return port;
+}
+
+function validateExactOrigin(originInput: string, sourceName: string): string {
+  const trimmed = originInput.trim();
+  if (!trimmed || trimmed === "*" || trimmed.includes("*")) {
+    throw new Error(
+      `Invalid ${sourceName} entry "${originInput}": wildcard or empty origins are not permitted.`
+    );
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    throw new Error(
+      `Invalid ${sourceName} entry "${originInput}": must be a valid http:// or https:// origin URL.`
+    );
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    throw new Error(
+      `Invalid ${sourceName} entry "${originInput}": only http: and https: protocols are allowed.`
+    );
+  }
+  if (parsed.origin !== trimmed) {
+    throw new Error(
+      `Invalid ${sourceName} entry "${originInput}": supply exact origin without trailing slash, path, query, or hash (expected "${parsed.origin}").`
+    );
+  }
+  return parsed.origin;
+}
+
+/**
+ * Resolves explicit CORS origin allowlist using:
+ * 1) ROOK_CORS_ORIGINS (comma-separated exact origins)
+ * 2) ROOK_ALLOWED_ORIGIN (backward-compatible single-origin fallback if explicitly set)
+ * 3) Default: [] (deny all cross-origin requests) in production, or localhost Vite origins in dev/test.
+ */
+export function parseCorsOrigins(options?: {
+  rawCorsOrigins?: string;
+  rawLegacyAllowedOrigin?: string;
+  isProduction?: boolean;
+}): string[] {
+  const rawCors = options?.rawCorsOrigins?.trim();
+  if (rawCors) {
+    const entries = rawCors.split(",").map((s) => s.trim());
+    if (entries.some((e) => e.length === 0)) {
+      throw new Error("Invalid ROOK_CORS_ORIGINS: empty comma-separated origin entry found.");
+    }
+    return Array.from(new Set(entries.map((entry) => validateExactOrigin(entry, "ROOK_CORS_ORIGINS"))));
+  }
+
+  const rawLegacy = options?.rawLegacyAllowedOrigin?.trim();
+  if (rawLegacy) {
+    return [validateExactOrigin(rawLegacy, "ROOK_ALLOWED_ORIGIN")];
+  }
+
+  return options?.isProduction ? [] : [...DEFAULT_DEV_CORS_ORIGINS];
+}
+
+/**
+ * Validates ROOK_TRUST_PROXY strictly.
+ * Defaults to false (safest when proxy topology is unconfigured).
+ * Never accepts unbounded "true"; allows "false", hop count "0".."10",
+ * or Express presets "loopback" / "linklocal" / "uniquelocal".
+ */
+export function parseTrustProxy(raw?: string): boolean | number | string {
+  const trimmed = raw?.trim();
+  if (!trimmed) return false;
+
+  const lower = trimmed.toLowerCase();
+  if (lower === "true") {
+    throw new Error(
+      'Invalid ROOK_TRUST_PROXY value "true": unrestricted proxy trust is forbidden. Use "false", hop count "1".."10", or "loopback" / "linklocal" / "uniquelocal".'
+    );
+  }
+  if (lower === "false" || lower === "0") {
+    return false;
+  }
+  if (/^\d+$/.test(lower)) {
+    const hops = Number.parseInt(lower, 10);
+    if (hops < 1 || hops > 10) {
+      throw new Error(
+        `Invalid ROOK_TRUST_PROXY value "${trimmed}": hop count must be between 1 and 10.`
+      );
+    }
+    return hops;
+  }
+  if (ALLOWED_TRUST_PROXY_PRESETS.has(lower)) {
+    return lower;
+  }
+
+  throw new Error(
+    `Invalid ROOK_TRUST_PROXY value "${trimmed}": expected "false", integer hops "1".."10", or "loopback" / "linklocal" / "uniquelocal".`
+  );
+}
+
+export class StorageUnavailableError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "StorageUnavailableError";
+  }
+}
+
+export interface DataDirResolution {
+  dataDir: string;
+  isExplicit: boolean;
+}
+
+/**
+ * Resolves ROOK runtime storage directory:
+ * - When ROOK_DATA_DIR is undefined: falls back to `<SERVER_ROOT>/.data` (zero-config local compatibility).
+ * - When ROOK_DATA_DIR is explicitly set in env: trims whitespace and rejects empty/whitespace-only or invalid values.
+ */
+export function resolveDataDir(
+  rawDataDir: string | undefined,
+  hasExplicitEnv: boolean,
+  serverRoot = SERVER_ROOT
+): DataDirResolution {
+  if (!hasExplicitEnv || rawDataDir === undefined) {
+    return {
+      dataDir: path.join(serverRoot, ".data"),
+      isExplicit: false,
+    };
+  }
+
+  if (rawDataDir.includes("\0")) {
+    throw new Error("Invalid ROOK_DATA_DIR configuration: path contains null bytes.");
+  }
+
+  const trimmed = rawDataDir.trim();
+  if (!trimmed) {
+    throw new Error(
+      "Invalid ROOK_DATA_DIR configuration: explicitly configured ROOK_DATA_DIR cannot be empty or whitespace-only."
+    );
+  }
+
+  return {
+    dataDir: path.resolve(trimmed),
+    isExplicit: true,
+  };
+}
+
+/**
+ * Initializes and validates a configured storage directory:
+ * - Creates missing directory recursively with restrictive 0700 permissions.
+ * - Rejects regular files, inaccessible paths, and read-only/unwritable mounts.
+ */
+export function validateAndPrepareDataDir(
+  dataDir: string,
+  options?: { probeWriteFile?: boolean }
+): void {
+  if (existsSync(dataDir)) {
+    let stats: ReturnType<typeof statSync>;
+    try {
+      stats = statSync(dataDir);
+    } catch (err) {
+      throw new Error(
+        `Invalid ROOK_DATA_DIR configuration: storage path is inaccessible (${err instanceof Error ? err.message : "stat failed"}).`
+      );
+    }
+    if (!stats.isDirectory()) {
+      throw new Error(
+        "Invalid ROOK_DATA_DIR configuration: target path exists and is not a directory."
+      );
+    }
+  } else {
+    try {
+      mkdirSync(dataDir, { recursive: true, mode: 0o700 });
+    } catch (err) {
+      throw new Error(
+        `Invalid ROOK_DATA_DIR configuration: unable to create storage directory (${err instanceof Error ? err.message : "mkdir failed"}).`
+      );
+    }
+  }
+
+  try {
+    accessSync(dataDir, fsConstants.R_OK | fsConstants.W_OK);
+  } catch (err) {
+    throw new Error(
+      `Invalid ROOK_DATA_DIR configuration: storage directory is not readable/writable (${err instanceof Error ? err.message : "access denied"}).`
+    );
+  }
+
+  if (options?.probeWriteFile) {
+    const probeFile = path.join(dataDir, `.rook-storage-probe.${process.pid}.${Date.now()}.tmp`);
+    try {
+      writeFileSync(probeFile, "ok", { encoding: "utf8", mode: 0o600 });
+      unlinkSync(probeFile);
+    } catch (err) {
+      throw new Error(
+        `Invalid ROOK_DATA_DIR configuration: storage directory write probe failed (${err instanceof Error ? err.message : "write failed"}).`
+      );
+    }
+  }
+}
+
+export function probeDataDirHealth(
+  dataDir: string,
+  options?: { probeWriteFile?: boolean }
+): { healthy: boolean; reason: "ok" | "missing" | "not_directory" | "unwritable" } {
+  try {
+    if (!existsSync(dataDir)) {
+      return { healthy: false, reason: "missing" };
+    }
+    const stats = statSync(dataDir);
+    if (!stats.isDirectory()) {
+      return { healthy: false, reason: "not_directory" };
+    }
+    accessSync(dataDir, fsConstants.R_OK | fsConstants.W_OK);
+    if (options?.probeWriteFile) {
+      const probeFile = path.join(dataDir, `.rook-health-probe.${process.pid}.${Date.now()}.tmp`);
+      writeFileSync(probeFile, "ok", { encoding: "utf8", mode: 0o600 });
+      unlinkSync(probeFile);
+    }
+    return { healthy: true, reason: "ok" };
+  } catch {
+    return { healthy: false, reason: "unwritable" };
+  }
+}
+
+export function isProductionEnvironment(): boolean {
+  return (process.env.NODE_ENV ?? "").toLowerCase() === "production";
+}
+
+/**
+ * Unprotected disposable comparison mode sends live Testnet transactions from a
+ * backend-managed disposable wallet. Disabled by default in production and in all
+ * environments unless explicitly enabled server-side via ROOK_ENABLE_UNPROTECTED_COMPARISON=true.
+ */
+export function isUnprotectedComparisonEnabled(): boolean {
+  return (process.env.ROOK_ENABLE_UNPROTECTED_COMPARISON ?? "").toLowerCase() === "true";
+}
+
+/**
+ * Automatic Friendbot funding is disabled by default in production and blocked on
+ * public attack requests. Local/controlled setup must opt in via ROOK_ENABLE_FRIENDBOT=true.
+ */
+export function isFriendbotEnabled(): boolean {
+  return (process.env.ROOK_ENABLE_FRIENDBOT ?? "").toLowerCase() === "true";
+}
+
+const resolvedCorsOrigins = parseCorsOrigins({
+  rawCorsOrigins: process.env.ROOK_CORS_ORIGINS,
+  rawLegacyAllowedOrigin: process.env.ROOK_ALLOWED_ORIGIN,
+  isProduction: isProductionEnvironment(),
+});
+const resolvedPort = parsePortValue(process.env.PORT, process.env.ROOK_PORT);
+const resolvedTrustProxy = parseTrustProxy(process.env.ROOK_TRUST_PROXY);
+const hasExplicitDataDir = Object.prototype.hasOwnProperty.call(process.env, "ROOK_DATA_DIR") &&
+  process.env.ROOK_DATA_DIR !== undefined;
+const resolvedDataDir = resolveDataDir(process.env.ROOK_DATA_DIR, hasExplicitDataDir, SERVER_ROOT);
+if (resolvedDataDir.isExplicit) {
+  validateAndPrepareDataDir(resolvedDataDir.dataDir, { probeWriteFile: true });
+}
+
 export const ROOK_SERVER_CONFIG = {
   serviceName: "rook-server" as const,
   version: "0.3.0",
@@ -57,12 +374,26 @@ export const ROOK_SERVER_CONFIG = {
   rpcUrl: configuredRpcUrl,
   horizonUrl: process.env.ROOK_HORIZON_URL || TESTNET_HORIZON_URL,
   friendbotUrl: process.env.ROOK_FRIENDBOT_URL || TESTNET_FRIENDBOT_URL,
-  port: Number.parseInt(process.env.ROOK_PORT ?? "4000", 10) || 4000,
+  port: resolvedPort,
+  corsOrigins: resolvedCorsOrigins,
+  trustProxy: resolvedTrustProxy,
   rpId: process.env.ROOK_RP_ID || "rook.local",
   allowedOrigin: process.env.ROOK_ALLOWED_ORIGIN || "https://rook.local",
-  dataDir: process.env.ROOK_DATA_DIR
-    ? path.resolve(process.env.ROOK_DATA_DIR)
-    : path.join(SERVER_ROOT, ".data"),
+  dataDir: resolvedDataDir.dataDir,
+  dataDirExplicit: resolvedDataDir.isExplicit,
+  rateLimits: {
+    attackWindowMs: parsePositiveIntEnv("ROOK_ATTACK_RATE_LIMIT_WINDOW_MS", 60_000),
+    attackMaxRequests: parsePositiveIntEnv("ROOK_ATTACK_RATE_LIMIT_MAX", 15),
+    protectedGlobalWindowMs: parsePositiveIntEnv("ROOK_PROTECTED_GLOBAL_WINDOW_MS", 60_000),
+    protectedGlobalMaxRequests: parsePositiveIntEnv("ROOK_PROTECTED_GLOBAL_LIMIT_MAX", 60),
+    unprotectedWindowMs: parsePositiveIntEnv("ROOK_UNPROTECTED_RATE_LIMIT_WINDOW_MS", 300_000),
+    unprotectedMaxRequests: parsePositiveIntEnv("ROOK_UNPROTECTED_RATE_LIMIT_MAX", 3),
+    unprotectedGlobalMaxRequests: parsePositiveIntEnv("ROOK_UNPROTECTED_GLOBAL_LIMIT_MAX", 10),
+    readWindowMs: parsePositiveIntEnv("ROOK_READ_RATE_LIMIT_WINDOW_MS", 60_000),
+    readMaxRequests: parsePositiveIntEnv("ROOK_READ_RATE_LIMIT_MAX", 60),
+    adminWindowMs: parsePositiveIntEnv("ROOK_ADMIN_RATE_LIMIT_WINDOW_MS", 60_000),
+    adminMaxRequests: parsePositiveIntEnv("ROOK_ADMIN_RATE_LIMIT_MAX", 15),
+  },
   contracts: {
     accountWasmHash: process.env.ROOK_ACCOUNT_WASM_HASH || ACCOUNT_WASM_HASH_V080,
     webauthnVerifier: process.env.ROOK_WEBAUTHN_VERIFIER_ADDRESS || WEBAUTHN_VERIFIER_TESTNET,

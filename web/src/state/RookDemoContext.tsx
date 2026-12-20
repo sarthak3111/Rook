@@ -32,7 +32,6 @@ import {
   explorerTxUrl,
   truncateStellarAddress,
 } from '../lib/constants';
-import { extractExecuteArgsFromUnsignedXdr } from '../lib/passkey-kit';
 import type { ActivityEvent, AgentPermissions, RecipientEntry } from '../types/rook';
 import { healthToPasskeyContracts, useWallet } from './WalletContext';
 
@@ -70,6 +69,7 @@ interface RookDemoContextValue {
   checksActive: number;
   isPaused: boolean;
   scenarios: ApiScenarioDescriptor[];
+  unprotectedComparisonEnabled: boolean;
   report: ApiReportResponse | null;
   dataModeLabel: string;
   selectAccountPreset: (preset: AccountPreset, customAccountId?: string) => void;
@@ -196,6 +196,7 @@ export function RookDemoProvider({ children }: { children: ReactNode }) {
   const [customAccountId, setCustomAccountId] = useState<string | null>(null);
   const [ruleSummary, setRuleSummary] = useState<OnChainRuleSummary | null>(null);
   const [scenarios, setScenarios] = useState<ApiScenarioDescriptor[]>([]);
+  const [unprotectedComparisonEnabled, setUnprotectedComparisonEnabled] = useState(false);
   const [report, setReport] = useState<ApiReportResponse | null>(null);
   const requestSeqRef = useRef(0);
 
@@ -235,6 +236,9 @@ export function RookDemoProvider({ children }: { children: ReactNode }) {
       setRuleSummary(overviewRes.ruleSummary);
       setPermissions(mapRuleSummaryToPermissions(overviewRes.agentName, overviewRes.ruleSummary));
       setScenarios(scenariosRes.scenarios);
+      setUnprotectedComparisonEnabled(
+        Boolean(scenariosRes.unprotectedComparisonEnabled ?? healthRes.unprotectedComparisonEnabled),
+      );
       setReport(reportRes);
 
       setApiActivityRecords(activityRes.events);
@@ -247,6 +251,8 @@ export function RookDemoProvider({ children }: { children: ReactNode }) {
     } catch (err) {
       if (seq !== requestSeqRef.current) return;
       setBackendOnline(false);
+      setUnprotectedComparisonEnabled(false);
+      setRuleSummary(null);
       setSyncError(
         err instanceof Error
           ? err.message
@@ -336,6 +342,7 @@ export function RookDemoProvider({ children }: { children: ReactNode }) {
           action: opts.action,
           payload: opts.payload,
         });
+        const { extractExecuteArgsFromUnsignedXdr } = await import('../lib/passkey-kit');
         const targetArgs = extractExecuteArgsFromUnsignedXdr(prep.unsignedXdr);
         const execRes = await executePasskeyAdmin({
           targetContract: prep.targetContract,
@@ -439,6 +446,7 @@ export function RookDemoProvider({ children }: { children: ReactNode }) {
       checksActive,
       isPaused,
       scenarios,
+      unprotectedComparisonEnabled,
       report,
       dataModeLabel,
       selectAccountPreset,
@@ -464,6 +472,7 @@ export function RookDemoProvider({ children }: { children: ReactNode }) {
       checksActive,
       isPaused,
       scenarios,
+      unprotectedComparisonEnabled,
       report,
       dataModeLabel,
       selectAccountPreset,

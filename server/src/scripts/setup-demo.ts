@@ -3,7 +3,7 @@ import { inspectSmartAccountAgentPolicy } from "../stellar/policy-inspector.js";
 
 async function main() {
   console.log("[ROOK M3 setup] Bootstrapping protected M2 demo Smart Account on Stellar Testnet...");
-  const meta = await getPublicDemoRuntimeMeta();
+  const meta = await getPublicDemoRuntimeMeta({ caller: "controlled_setup" });
   const state = await inspectSmartAccountAgentPolicy(meta.smartAccountAddress, {
     agentSignerPublicKey: meta.agentSignerPublicKey,
   });

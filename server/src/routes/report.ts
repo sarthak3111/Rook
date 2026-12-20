@@ -1,12 +1,15 @@
-import { Router } from "express";
+import { Router, type RequestHandler } from "express";
 import { StrKey } from "@stellar/stellar-sdk";
 import { listAttackEvidence } from "../store/evidence-store.js";
 import { getPublicDemoRuntimeMeta, getRecipientLabelMap } from "../stellar/agent-custody.js";
 import { inspectSmartAccountAgentPolicy } from "../stellar/policy-inspector.js";
 
-export const reportRouter = Router();
+const passthrough: RequestHandler = (_req, _res, next) => next();
 
-reportRouter.get("/report", async (req, res, next) => {
+export function createReportRouter(readLimiter: RequestHandler = passthrough): Router {
+  const router = Router();
+
+  router.get("/report", readLimiter, async (req, res, next) => {
   try {
     const requestedAccount =
       typeof req.query.accountId === "string" && req.query.accountId.trim().length > 0
@@ -103,3 +106,8 @@ reportRouter.get("/report", async (req, res, next) => {
     next(err);
   }
 });
+
+  return router;
+}
+
+export const reportRouter = createReportRouter();

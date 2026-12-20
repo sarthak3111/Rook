@@ -32,6 +32,7 @@ export interface ApiHealthResponse {
   referenceM2EvidenceAccount: string;
   phase2ReferenceAccount?: string;
   custodyHealthy?: boolean;
+  unprotectedComparisonEnabled?: boolean;
   contracts: {
     accountWasmHash: string;
     webauthnVerifier?: string;
@@ -218,21 +219,25 @@ export interface ApiActivityResponse {
   timestamp: string;
 }
 
+export interface ApiReportCheck {
+  id: string;
+  name?: string;
+  label?: string;
+  enforcedOnChain: boolean;
+  status?: string;
+  contractAddress?: string | null;
+  detail: string;
+}
+
 export interface ApiReportResponse {
   reportId: string;
   generatedAt: string;
   agentName: string;
   network: 'testnet';
   smartAccountAddress: string;
-  overallStatus: 'SECURE' | 'PAUSED' | 'DEGRADED';
+  overallStatus: string;
   policySummary: OnChainRuleSummary;
-  checks: Array<{
-    id: string;
-    label: string;
-    enforcedOnChain: boolean;
-    contractAddress: string | null;
-    detail: string;
-  }>;
+  checks: ApiReportCheck[];
   scenarioResults: ApiAttackEvidence[];
   improvements: string[];
 }
@@ -308,10 +313,16 @@ export const rookApi = {
     });
   },
 
-  getAttackScenarios(): Promise<{ network: 'testnet'; scenarios: ApiScenarioDescriptor[] }> {
-    return requestJson<{ network: 'testnet'; scenarios: ApiScenarioDescriptor[] }>(
-      '/api/attacks/scenarios',
-    );
+  getAttackScenarios(): Promise<{
+    network: 'testnet';
+    unprotectedComparisonEnabled?: boolean;
+    scenarios: ApiScenarioDescriptor[];
+  }> {
+    return requestJson<{
+      network: 'testnet';
+      unprotectedComparisonEnabled?: boolean;
+      scenarios: ApiScenarioDescriptor[];
+    }>('/api/attacks/scenarios');
   },
 
   runAttack(body: {

@@ -228,6 +228,8 @@ npm run dev -- --host localhost --port 5173
 Open `http://localhost:5173` in your browser. Use `localhost` for local WebAuthn/passkey development.
 
 > The backend's live demo routes depend on its local Testnet runtime/custody configuration. A clean clone may require the project maintainer's documented demo setup before live Testnet operations are available. Do not copy or request another person's secret key.
+>
+> For public Vercel / Render / Railway deployment, repository-root build commands, `ROOK_DATA_DIR` persistent volume seeding (`setup:demo`), and health-check expectations, see [DEPLOYMENT.md](DEPLOYMENT.md).
 
 ## Tests
 

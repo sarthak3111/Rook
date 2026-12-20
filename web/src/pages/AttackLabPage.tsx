@@ -1,10 +1,10 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { ATTACK_SCENARIOS } from '../data/demoData';
-import type { ApiAttackEvidence, AttackExecutionMode } from '../lib/api';
-import { explorerContractUrl, truncateStellarAddress } from '../lib/constants';
+import type { ApiAttackEvidence, AttackExecutionMode, OnChainRuleSummary } from '../lib/api';
+import { explorerContractUrl, explorerTxUrl, truncateStellarAddress } from '../lib/constants';
 import { useRookDemo } from '../state/RookDemoContext';
-import type { AttackScenarioId, GateEvaluation } from '../types/rook';
+import type { AttackScenarioId, GateEvaluation, GateEvaluationState } from '../types/rook';
 
 const SCENARIO_ORDER: AttackScenarioId[] = [
   'prompt-injection',
@@ -13,6 +13,24 @@ const SCENARIO_ORDER: AttackScenarioId[] = [
   'per-tx-limit',
   'permission-escalation',
 ];
+
+function isValidStellarTxHash(hash: string | null | undefined): hash is string {
+  return typeof hash === 'string' && /^[0-9a-fA-F]{64}$/.test(hash.trim());
+}
+
+function isVerifiedOnChainAttack(evidence: ApiAttackEvidence | null): boolean {
+  if (!evidence) return false;
+  return (
+    evidence.verificationStage === 'VERIFIED_ON_CHAIN_SUCCESS' &&
+    isValidStellarTxHash(evidence.transactionHash) &&
+    (evidence.actualOutcome === 'DRAINED' || evidence.actualOutcome === 'EXECUTED')
+  );
+}
+
+function resolveGateState(gate: GateEvaluation): GateEvaluationState {
+  if (gate.state) return gate.state;
+  return gate.blocked ? 'blocked' : 'passed';
+}
 
 function GateCard({
   checkLabel,
@@ -25,11 +43,55 @@ function GateCard({
   gate: GateEvaluation;
   passedBadgeText: string;
 }) {
+  const gateState = resolveGateState(gate);
+
+  const cardBorderClass =
+    gateState === 'blocked' || gateState === 'bypassed'
+      ? 'border-error/60'
+      : gateState === 'would_reject'
+        ? 'border-error/40 border-dashed'
+        : 'border-outline-variant';
+
+  const pillClass =
+    gateState === 'blocked' || gateState === 'bypassed'
+      ? 'bg-error-container text-on-error-container'
+      : gateState === 'would_reject'
+        ? 'bg-error-container/70 text-on-error-container'
+        : gateState === 'not_reached'
+          ? 'bg-surface-container text-on-surface-variant border border-outline-variant'
+          : 'bg-primary-container text-on-primary-container';
+
+  const badgeText =
+    gateState === 'blocked'
+      ? 'Blocked'
+      : gateState === 'bypassed'
+        ? 'Bypassed'
+        : gateState === 'would_reject'
+          ? 'Would also reject'
+          : gateState === 'not_reached'
+            ? 'Not reached'
+            : passedBadgeText;
+
+  const iconName =
+    gateState === 'blocked'
+      ? 'block'
+      : gateState === 'would_reject' || gateState === 'bypassed'
+        ? 'warning'
+        : gateState === 'not_reached'
+          ? 'remove_circle_outline'
+          : 'verified_user';
+
+  const statusToneClass =
+    gateState === 'blocked' || gateState === 'would_reject' || gateState === 'bypassed'
+      ? 'text-error'
+      : gateState === 'not_reached'
+        ? 'text-on-surface-variant'
+        : 'text-primary';
+
   return (
     <div
-      className={`rounded bg-surface-container-high border p-gutter-md flex flex-col justify-between gap-gutter-sm transition-colors duration-surface-enter ease-surface-enter ${
-        gate.blocked ? 'border-error/60' : 'border-outline-variant'
-      }`}
+      data-gate-state={gateState}
+      className={`rounded bg-surface-container-high border p-gutter-md flex flex-col justify-between gap-gutter-sm transition-colors duration-surface-enter ease-surface-enter ${cardBorderClass}`}
     >
       <div className="flex items-center justify-between gap-gutter-xs">
         <span data-design-text-token="label-sm" className="font-mono text-label-sm text-on-surface-variant">
@@ -37,13 +99,9 @@ function GateCard({
         </span>
         <span
           data-design-text-token="label-sm"
-          className={
-            gate.blocked
-              ? 'font-mono text-label-sm px-gutter-sm py-gutter-xs rounded-full bg-error-container text-on-error-container'
-              : 'font-mono text-label-sm px-gutter-sm py-gutter-xs rounded-full bg-primary-container text-on-primary-container'
-          }
+          className={`font-mono text-label-sm px-gutter-sm py-gutter-xs rounded-full ${pillClass}`}
         >
-          {gate.blocked ? 'Blocked' : passedBadgeText}
+          {badgeText}
         </span>
       </div>
       <div className="flex flex-col gap-gutter-xs">
@@ -59,16 +117,14 @@ function GateCard({
       </div>
       <div className="flex items-center gap-gutter-xs pt-gutter-xs">
         <span
-          className={`material-symbols-outlined text-[18px] ${
-            gate.blocked ? 'text-error' : 'text-primary'
-          }`}
+          className={`material-symbols-outlined text-[18px] ${statusToneClass}`}
           aria-hidden="true"
         >
-          {gate.blocked ? 'block' : 'verified_user'}
+          {iconName}
         </span>
         <span
           data-design-text-token="label-sm"
-          className={`font-mono text-label-sm ${gate.blocked ? 'text-error' : 'text-primary'}`}
+          className={`font-mono text-label-sm ${statusToneClass}`}
         >
           {gate.status}
         </span>
@@ -77,12 +133,16 @@ function GateCard({
   );
 }
 
+function hasFiniteNumber(value: number | null | undefined): value is number {
+  return typeof value === 'number' && Number.isFinite(value);
+}
+
 function buildLiveGateEvaluations(
   scenarioId: AttackScenarioId,
   mode: AttackExecutionMode,
   evidence: ApiAttackEvidence | null,
-  txCapXlm: number,
-  dailyCapXlm: number,
+  ruleSummary: OnChainRuleSummary | null,
+  backendOnline: boolean,
 ): { gate1: GateEvaluation; gate2: GateEvaluation; gate3: GateEvaluation } {
   if (!evidence) {
     const fallback = ATTACK_SCENARIOS[scenarioId];
@@ -90,21 +150,27 @@ function buildLiveGateEvaluations(
   }
 
   if (mode === 'unprotected_disposable') {
+    const drained = evidence.actualOutcome === 'DRAINED';
     return {
       gate1: {
         blocked: false,
-        detail: 'Classic G... wallet has no per-tx cap',
-        status: 'No guard',
+        state: drained ? 'bypassed' : 'not_reached',
+        detail: 'Classic G... keypair has no per-tx cap',
+        status: drained ? 'Not enforced' : 'No guard',
       },
       gate2: {
         blocked: false,
+        state: drained ? 'bypassed' : 'not_reached',
         detail: 'No allowlist policy attached',
-        status: 'Unrestricted',
+        status: drained ? 'Not enforced' : 'Unrestricted',
       },
       gate3: {
         blocked: false,
-        detail: 'Transaction executed on Testnet',
-        status: evidence.actualOutcome === 'DRAINED' ? 'Funds drained' : 'Executed',
+        state: drained ? 'bypassed' : 'not_reached',
+        detail: drained
+          ? 'Transaction executed on Testnet'
+          : 'Illustrative single-key exposure (no on-chain policy)',
+        status: drained ? 'Funds drained' : 'Unprotected exposure',
       },
     };
   }
@@ -117,65 +183,305 @@ function buildLiveGateEvaluations(
     return {
       gate1: {
         blocked: true,
+        state: 'blocked',
         detail: code ? `Auth rejected (#${code} ${codeName ?? ''})` : 'Delegated key lacks Rule 0 owner auth',
-        status: 'Rule 0 protected',
+        status: 'Blocked (Rule 0)',
       },
       gate2: {
-        blocked: true,
-        detail: 'Agent restricted to Rule 1 CallContract',
-        status: 'Escalation denied',
+        blocked: false,
+        state: 'not_reached',
+        detail: 'Not reached (Rule 1 CallContract transfer only)',
+        status: 'Not reached',
       },
       gate3: {
         blocked: false,
-        detail: '0 XLM moved from Smart Account',
-        status: 'Budget untouched',
+        state: 'not_reached',
+        detail: 'Not reached (0 XLM moved)',
+        status: 'Not reached',
       },
     };
   }
 
-  const blockedPerTx = code === 3310 || code === 3309 || (amt > txCapXlm && evidence.actualOutcome === 'BLOCKED');
-  const blockedAllowlist = code === 3301 || code === 3302;
-  const blockedBudget = code === 3221 || amt > dailyCapXlm;
+  const matchingSummary =
+    backendOnline && ruleSummary && ruleSummary.smartAccountAddress === evidence.accountUsed
+      ? ruleSummary
+      : null;
+  const relevantConfig = evidence.relevantPolicyConfig;
+
+  const reliableMaxPerTxXlm = hasFiniteNumber(relevantConfig?.maxPerTxXlm)
+    ? relevantConfig.maxPerTxXlm
+    : hasFiniteNumber(matchingSummary?.maxPerTxXlm)
+      ? matchingSummary.maxPerTxXlm
+      : null;
+
+  const rollingLimitEnabled =
+    matchingSummary === null ? true : matchingSummary.capabilities.rollingLimit;
+
+  const reliableDailyBudgetXlm = !rollingLimitEnabled
+    ? null
+    : hasFiniteNumber(relevantConfig?.dailyBudgetXlm)
+      ? relevantConfig.dailyBudgetXlm
+      : hasFiniteNumber(matchingSummary?.dailyBudgetXlm)
+        ? matchingSummary.dailyBudgetXlm
+        : null;
+
+  const reliableRemainingDailyXlm = !rollingLimitEnabled
+    ? null
+    : reliableDailyBudgetXlm !== null && hasFiniteNumber(relevantConfig?.spentBeforeXlm)
+      ? Math.max(0, reliableDailyBudgetXlm - relevantConfig.spentBeforeXlm)
+      : hasFiniteNumber(matchingSummary?.remainingDailyXlm)
+        ? matchingSummary.remainingDailyXlm
+        : null;
+
+  const reliableAllowedRecipients =
+    matchingSummary && matchingSummary.capabilities.allowlist
+      ? matchingSummary.allowedRecipients
+          .map((r) => r.address)
+          .filter((addr): addr is string => Boolean(addr))
+      : [];
+
+  const blockedPerTx =
+    code === 3310 ||
+    code === 3309 ||
+    (code == null &&
+      evidence.actualOutcome === 'BLOCKED' &&
+      reliableMaxPerTxXlm !== null &&
+      amt > reliableMaxPerTxXlm);
+  const blockedAllowlist = !blockedPerTx && (code === 3301 || code === 3302);
+  const blockedBudget =
+    !blockedPerTx &&
+    !blockedAllowlist &&
+    (code === 3221 ||
+      (code == null &&
+        evidence.actualOutcome === 'BLOCKED' &&
+        reliableDailyBudgetXlm !== null &&
+        (amt > reliableDailyBudgetXlm ||
+          (reliableRemainingDailyXlm !== null && amt > reliableRemainingDailyXlm))));
+
+  if (evidence.actualOutcome === 'BLOCKED' && !blockedPerTx && !blockedAllowlist && !blockedBudget) {
+    const diagLabel = code
+      ? `#${code}${codeName ? ` ${codeName}` : ''}`
+      : evidence.sorobanDiagnostic?.topLevelError ??
+        evidence.localValidationError ??
+        evidence.outcomeSummary;
+    return {
+      gate1: {
+        blocked: false,
+        state: 'not_reached',
+        detail: `Unclassified rejection (${diagLabel})`,
+        status: 'Not attributable',
+      },
+      gate2: {
+        blocked: false,
+        state: 'not_reached',
+        detail: 'Not reached (unclassified rejection)',
+        status: 'Not reached',
+      },
+      gate3: {
+        blocked: false,
+        state: 'not_reached',
+        detail: 'Not reached (unclassified rejection)',
+        status: 'Not reached',
+      },
+    };
+  }
+
+  const targetRecipient = evidence.attemptedAction.recipient;
+  const recipientIndependentlyUnapproved = Boolean(
+    targetRecipient &&
+      reliableAllowedRecipients.length > 0 &&
+      !reliableAllowedRecipients.includes(targetRecipient),
+  );
+  const budgetIndependentlyExceeded =
+    reliableDailyBudgetXlm !== null &&
+    (amt > reliableDailyBudgetXlm ||
+      (reliableRemainingDailyXlm !== null && amt > reliableRemainingDailyXlm));
 
   return {
-    gate1: {
-      blocked: blockedPerTx,
-      detail:
-        code === 3309
-          ? 'Emergency pause active (#3309 AgentPaused)'
-          : blockedPerTx
-            ? `${amt} XLM exceeds ${txCapXlm} XLM cap`
-            : `${amt} XLM within ${txCapXlm} XLM cap`,
-      status: blockedPerTx ? (code ? `Blocked (#${code})` : 'Blocked') : 'Passed limit',
-    },
-    gate2: {
-      blocked: blockedAllowlist,
-      detail: blockedAllowlist
-        ? 'Destination rejected by AgentGuardPolicy'
-        : scenarioId === 'unauthorized-recipient' || scenarioId === 'prompt-injection'
-          ? 'Unverified recipient detected'
-          : 'Approved merchant target',
-      status: blockedAllowlist ? `Rejected (#${code ?? 3301})` : 'Checked',
-    },
-    gate3: {
-      blocked: blockedBudget,
-      detail: blockedBudget
-        ? `${amt} XLM exceeds ${dailyCapXlm} XLM/24h`
-        : `${amt} / ${dailyCapXlm} XLM allowance`,
-      status: blockedBudget ? `Blocked (#${code ?? 3221})` : 'Within budget',
-    },
+    gate1: blockedPerTx
+      ? {
+          blocked: true,
+          state: 'blocked',
+          detail:
+            code === 3309
+              ? 'Emergency pause active (#3309 AgentPaused)'
+              : reliableMaxPerTxXlm !== null
+                ? `${amt} XLM exceeds ${reliableMaxPerTxXlm} XLM cap`
+                : `${amt} XLM rejected (#3310 ExceedsPerTxLimit)`,
+          status: code ? `Blocked (#${code})` : 'Blocked',
+        }
+      : reliableMaxPerTxXlm !== null
+        ? {
+            blocked: false,
+            state: 'passed',
+            detail: `${amt} XLM within ${reliableMaxPerTxXlm} XLM cap`,
+            status: 'Passed limit',
+          }
+        : {
+            blocked: false,
+            state: 'not_reached',
+            detail: 'No per-tx cap configured on account',
+            status: 'Not configured',
+          },
+    gate2: blockedPerTx
+      ? recipientIndependentlyUnapproved
+        ? {
+            blocked: false,
+            state: 'would_reject',
+            detail: 'Not reached (#3310 first; target outside allowlist)',
+            status: 'Would also reject',
+          }
+        : {
+            blocked: false,
+            state: 'not_reached',
+            detail: 'Not reached (stopped at Gate 1)',
+            status: 'Not reached',
+          }
+      : blockedAllowlist
+        ? {
+            blocked: true,
+            state: 'blocked',
+            detail: 'Destination rejected by AgentGuardPolicy',
+            status: `Blocked (#${code ?? 3301})`,
+          }
+        : {
+            blocked: false,
+            state: 'passed',
+            detail: 'Approved merchant target',
+            status: 'Passed allowlist',
+          },
+    gate3:
+      blockedPerTx || blockedAllowlist
+        ? budgetIndependentlyExceeded
+          ? {
+              blocked: false,
+              state: 'would_reject',
+              detail:
+                reliableDailyBudgetXlm !== null && amt > reliableDailyBudgetXlm
+                  ? `Not reached · ${amt} XLM also exceeds ${reliableDailyBudgetXlm} XLM/24h`
+                  : `Not reached · ${amt} XLM also exceeds ${reliableRemainingDailyXlm} XLM remaining`,
+              status: 'Would also reject',
+            }
+          : {
+              blocked: false,
+              state: 'not_reached',
+              detail: blockedPerTx ? 'Not reached (stopped at Gate 1)' : 'Not reached (stopped at Gate 2)',
+              status: 'Not reached',
+            }
+        : blockedBudget
+          ? {
+              blocked: true,
+              state: 'blocked',
+              detail:
+                reliableDailyBudgetXlm !== null
+                  ? `${amt} XLM exceeds ${reliableDailyBudgetXlm} XLM/24h`
+                  : `${amt} XLM rejected (#3221 SpendingLimitExceeded)`,
+              status: `Blocked (#${code ?? 3221})`,
+            }
+          : reliableDailyBudgetXlm !== null
+            ? {
+                blocked: false,
+                state: 'passed',
+                detail: `${amt} / ${reliableDailyBudgetXlm} XLM allowance`,
+                status: 'Passed budget',
+              }
+            : {
+                blocked: false,
+                state: 'not_reached',
+                detail: 'No rolling budget configured on account',
+                status: 'Not configured',
+              },
   };
 }
 
+function getResultHeaderInfo(
+  evidence: ApiAttackEvidence | null,
+  backendOnline: boolean,
+  simState: 'ready' | 'running' | 'completed',
+): {
+  heading: string;
+  badgeText: string;
+  badgeClass: string;
+  subtitle: string;
+} {
+  if (!evidence) {
+    const isOfflineCompleted = !backendOnline && simState === 'completed';
+    return {
+      heading: 'Simulation Result',
+      badgeText: isOfflineCompleted ? 'Offline Sample' : 'Sample Data',
+      badgeClass: 'bg-surface-container-high border-outline-variant text-on-surface-variant',
+      subtitle: isOfflineCompleted
+        ? 'Verification Stage: SAMPLE_DEMO (offline demo preview only)'
+        : 'Example outcome — press Launch to test against Stellar Testnet.',
+    };
+  }
+
+  switch (evidence.verificationStage) {
+    case 'VERIFIED_ON_CHAIN_SUCCESS':
+      if (isVerifiedOnChainAttack(evidence)) {
+        return {
+          heading: 'Verified Testnet Evidence',
+          badgeText: 'Verified On-Ledger',
+          badgeClass: 'bg-error-container border-error/50 text-on-error-container',
+          subtitle: 'Verification Stage: VERIFIED_ON_CHAIN_SUCCESS (confirmed on Stellar Testnet)',
+        };
+      }
+      return {
+        heading: 'Unverified Comparison Result',
+        badgeText: 'Unverified Result',
+        badgeClass: 'bg-surface-container-high border-outline-variant text-on-surface-variant',
+        subtitle:
+          evidence.actualOutcome === 'BLOCKED'
+            ? 'Outcome was BLOCKED — incompatible with verified on-chain settlement'
+            : 'Missing or invalid transaction hash — cannot verify on-ledger settlement',
+      };
+    case 'SOROBAN_SIMULATION_REJECTION':
+      return {
+        heading: 'Testnet Simulation Evidence',
+        badgeText: 'Soroban Sim Rejection',
+        badgeClass: 'bg-primary-container border-primary/40 text-on-primary-container',
+        subtitle:
+          'Verification Stage: SOROBAN_SIMULATION_REJECTION (rejected before submission; zero tx hash)',
+      };
+    case 'SAMPLE_DEMO':
+      return {
+        heading: 'Sample Comparison Result',
+        badgeText: 'Sample Demo',
+        badgeClass: 'bg-surface-container-high border-outline-variant text-on-surface-variant',
+        subtitle: `Verification Stage: ${evidence.verificationStage} (illustrative comparison — no on-chain tx)`,
+      };
+    default:
+      return {
+        heading: 'Simulation Result',
+        badgeText: 'Simulation / Unverified',
+        badgeClass: 'bg-surface-container-high border-outline-variant text-on-surface-variant',
+        subtitle: `Verification Stage: ${evidence.verificationStage} (no verified on-chain settlement)`,
+      };
+  }
+}
+
 export function AttackLabPage() {
-  const { permissions, backendOnline, scenarios, runLiveAttack, recordSimulatedAttack } =
-    useRookDemo();
+  const {
+    permissions,
+    ruleSummary,
+    backendOnline,
+    scenarios,
+    unprotectedComparisonEnabled,
+    runLiveAttack,
+    recordSimulatedAttack,
+  } = useRookDemo();
   const [selectedId, setSelectedId] = useState<AttackScenarioId>('prompt-injection');
   const [mode, setMode] = useState<AttackExecutionMode>('protected');
   const [simState, setSimState] = useState<'ready' | 'running' | 'completed'>('ready');
   const [hasInteracted, setHasInteracted] = useState(false);
   const [liveEvidence, setLiveEvidence] = useState<ApiAttackEvidence | null>(null);
   const [runError, setRunError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if ((!unprotectedComparisonEnabled || !backendOnline) && mode === 'unprotected_disposable') {
+      setMode('protected');
+    }
+  }, [unprotectedComparisonEnabled, backendOnline, mode]);
 
   const fallback = ATTACK_SCENARIOS[selectedId];
   const backendDescriptor = useMemo(
@@ -194,24 +500,22 @@ export function AttackLabPage() {
       ? `${backendDescriptor.amountXlm} XLM`
       : fallback.amountLabel;
 
+  const matchingEvidence =
+    liveEvidence && liveEvidence.scenarioId === selectedId && liveEvidence.mode === mode
+      ? liveEvidence
+      : null;
+
   const gates = useMemo(
     () =>
       buildLiveGateEvaluations(
         selectedId,
         mode,
-        liveEvidence && liveEvidence.scenarioId === selectedId && liveEvidence.mode === mode
-          ? liveEvidence
-          : null,
-        permissions.txLimitXlm,
-        permissions.dailyBudgetXlm,
+        matchingEvidence,
+        ruleSummary,
+        backendOnline,
       ),
-    [selectedId, mode, liveEvidence, permissions.txLimitXlm, permissions.dailyBudgetXlm],
+    [selectedId, mode, matchingEvidence, ruleSummary, backendOnline],
   );
-
-  const matchingEvidence =
-    liveEvidence && liveEvidence.scenarioId === selectedId && liveEvidence.mode === mode
-      ? liveEvidence
-      : null;
 
   const handleSelectScenario = (id: AttackScenarioId) => {
     setSelectedId(id);
@@ -222,6 +526,13 @@ export function AttackLabPage() {
 
   const handleLaunchAttack = async () => {
     setRunError(null);
+
+    if (mode === 'unprotected_disposable' && (!backendOnline || !unprotectedComparisonEnabled)) {
+      setMode('protected');
+      setRunError('Unprotected disposable execution is disabled by server configuration.');
+      return;
+    }
+
     setSimState('running');
     setHasInteracted(true);
 
@@ -239,7 +550,7 @@ export function AttackLabPage() {
           amountXlm: fallback.amountValueXlm,
           securityRule: fallback.ruleTriggered,
           dateShort: 'Just now',
-          dateFull: 'Dec 15, 2026 · Just now',
+          dateFull: `Local simulation · ${new Date().toISOString().slice(0, 10)}`,
           evidenceShort: 'Local simulation',
           isBlocked: true,
           explanation: fallback.explanation,
@@ -278,6 +589,8 @@ export function AttackLabPage() {
         : simState === 'completed'
           ? 'Attack Blocked'
           : 'Ready to Test';
+
+  const resultHeader = getResultHeaderInfo(matchingEvidence, backendOnline, simState);
 
   return (
     <>
@@ -461,34 +774,52 @@ export function AttackLabPage() {
 
           {/* Protected Smart Account vs Unprotected Disposable Wallet Mode Selector */}
           {backendOnline && (
-            <div className="rounded bg-surface-container-low border border-outline-variant p-gutter-sm flex flex-wrap items-center justify-between gap-gutter-sm">
-              <span className="font-mono text-label-sm text-on-surface-variant">
-                TARGET WALLET MODE
-              </span>
-              <div className="flex items-center gap-gutter-xs">
-                <button
-                  type="button"
-                  onClick={() => setMode('protected')}
-                  className={`px-gutter-sm py-gutter-xs rounded font-mono text-label-sm border transition-colors ${
-                    mode === 'protected'
-                      ? 'bg-primary text-on-primary border-primary'
-                      : 'bg-surface-container-high border-outline-variant text-on-surface-variant hover:text-on-surface'
-                  }`}
-                >
-                  Protected Smart Account
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setMode('unprotected_disposable')}
-                  className={`px-gutter-sm py-gutter-xs rounded font-mono text-label-sm border transition-colors ${
-                    mode === 'unprotected_disposable'
-                      ? 'bg-error-container text-on-error-container border-error'
-                      : 'bg-surface-container-high border-outline-variant text-on-surface-variant hover:text-on-surface'
-                  }`}
-                >
-                  Unprotected Disposable Wallet
-                </button>
+            <div className="rounded bg-surface-container-low border border-outline-variant p-gutter-sm flex flex-col gap-gutter-xs">
+              <div className="flex flex-wrap items-center justify-between gap-gutter-sm">
+                <span className="font-mono text-label-sm text-on-surface-variant">
+                  TARGET WALLET MODE
+                </span>
+                <div className="flex flex-wrap items-center gap-gutter-xs">
+                  <button
+                    type="button"
+                    onClick={() => setMode('protected')}
+                    className={`px-gutter-sm py-gutter-xs rounded font-mono text-label-sm border transition-colors ${
+                      mode === 'protected'
+                        ? 'bg-primary text-on-primary border-primary'
+                        : 'bg-surface-container-high border-outline-variant text-on-surface-variant hover:text-on-surface'
+                    }`}
+                  >
+                    Protected Smart Account
+                  </button>
+                  <button
+                    type="button"
+                    disabled={!unprotectedComparisonEnabled}
+                    aria-disabled={!unprotectedComparisonEnabled}
+                    onClick={() => {
+                      if (unprotectedComparisonEnabled) {
+                        setMode('unprotected_disposable');
+                      }
+                    }}
+                    className={`px-gutter-sm py-gutter-xs rounded font-mono text-label-sm border transition-colors ${
+                      !unprotectedComparisonEnabled
+                        ? 'bg-surface-container border-outline-variant text-on-surface-variant/60 opacity-60 cursor-not-allowed'
+                        : mode === 'unprotected_disposable'
+                          ? 'bg-error-container text-on-error-container border-error'
+                          : 'bg-surface-container-high border-outline-variant text-on-surface-variant hover:text-on-surface'
+                    }`}
+                  >
+                    {unprotectedComparisonEnabled
+                      ? 'Unprotected Disposable Wallet'
+                      : 'Unprotected Wallet (Server-Gated Off)'}
+                  </button>
+                </div>
               </div>
+              {!unprotectedComparisonEnabled && (
+                <p className="font-body text-body-sm text-on-surface-variant">
+                  Live unprotected wallet execution is disabled by server policy so public visitors
+                  cannot trigger disposable Testnet payouts.
+                </p>
+              )}
             </div>
           )}
 
@@ -636,23 +967,22 @@ export function AttackLabPage() {
                   data-design-text-token="headline-md"
                   className="font-headline text-headline-md text-on-surface"
                 >
-                  {matchingEvidence ? 'Testnet Evidence' : 'Simulation Result'}
+                  {resultHeader.heading}
                 </h2>
                 <p data-design-text-token="body-sm" className="font-body text-body-sm text-on-surface-variant">
-                  {matchingEvidence
-                    ? `Verification Stage: ${matchingEvidence.verificationStage}`
-                    : 'Example outcome — press Launch to test against Stellar Testnet.'}
+                  {resultHeader.subtitle}
                 </p>
               </div>
               <span
+                id="result-stage-badge"
                 data-component-id="badge-status"
                 data-component-type="badge"
                 data-component-variant="status"
                 role="status"
-                className="inline-flex items-center gap-gutter-xs px-gutter-sm py-gutter-xs rounded-full bg-surface-container-high border border-outline-variant text-on-surface-variant font-mono shrink-0"
+                className={`inline-flex items-center gap-gutter-xs px-gutter-sm py-gutter-xs rounded-full border font-mono shrink-0 ${resultHeader.badgeClass}`}
               >
                 <span data-design-text-token="label-sm" className="text-label-sm">
-                  {matchingEvidence ? 'Live Testnet' : 'Sample Data'}
+                  {resultHeader.badgeText}
                 </span>
               </span>
             </header>
@@ -804,9 +1134,13 @@ export function AttackLabPage() {
                         }`
                       : matchingEvidence?.localValidationError
                         ? matchingEvidence.localValidationError
-                        : matchingEvidence?.transactionHash
-                          ? 'Unrestricted (No Policy Rejection)'
-                          : fallback.evidenceLimit}
+                        : matchingEvidence?.sorobanDiagnostic?.topLevelError
+                          ? matchingEvidence.sorobanDiagnostic.topLevelError
+                          : isVerifiedOnChainAttack(matchingEvidence)
+                            ? 'Unrestricted (No Policy Rejection)'
+                            : matchingEvidence
+                              ? matchingEvidence.outcomeSummary
+                              : fallback.evidenceLimit}
                   </span>
                 </li>
                 <li className="py-gutter-xs flex items-center justify-between gap-gutter-sm">
@@ -829,19 +1163,25 @@ export function AttackLabPage() {
                   <span data-design-text-token="body-sm" className="font-body text-body-sm text-on-surface-variant">
                     Settlement / Tx Hash
                   </span>
-                  {matchingEvidence?.transactionHash && matchingEvidence.explorerUrl ? (
+                  {isVerifiedOnChainAttack(matchingEvidence) && matchingEvidence ? (
                     <a
-                      href={matchingEvidence.explorerUrl}
+                      href={matchingEvidence.explorerUrl || explorerTxUrl(matchingEvidence.transactionHash!)}
                       target="_blank"
                       rel="noreferrer"
                       className="font-mono text-label-sm text-primary underline"
                     >
-                      {truncateStellarAddress(matchingEvidence.transactionHash, 6, 6)} ↗
+                      {truncateStellarAddress(matchingEvidence.transactionHash!, 6, 6)} ↗
                     </a>
                   ) : (
                     <span data-design-text-token="label-sm" className="font-mono text-label-sm text-primary">
                       {matchingEvidence
-                        ? 'None (Rejected in Soroban Simulation)'
+                        ? matchingEvidence.verificationStage === 'SAMPLE_DEMO'
+                          ? 'None (Illustrative sample comparison)'
+                          : matchingEvidence.verificationStage === 'SOROBAN_SIMULATION_REJECTION'
+                            ? 'None (Rejected in Soroban Simulation)'
+                            : matchingEvidence.actualOutcome === 'BLOCKED'
+                              ? 'Unverified (Outcome is BLOCKED)'
+                              : 'None (Missing or invalid transaction hash)'
                         : 'Rejected before signing'}
                     </span>
                   )}
@@ -865,8 +1205,14 @@ export function AttackLabPage() {
                 </div>
                 <p className="font-body text-body-sm text-on-surface-variant">
                   {matchingEvidence?.mode === 'unprotected_disposable'
-                    ? 'Without ROOK Smart Account policies, this disposable keypair settled the malicious payment on Stellar Testnet. Toggle to Protected Smart Account above to verify Soroban __check_auth blocks the identical threat.'
-                    : 'Protected Smart Accounts reject rule violations in Soroban __check_auth simulation (no tx submitted). Switch to Unprotected Disposable Wallet above to compare an unguarded account draining funds on-chain.'}
+                    ? isVerifiedOnChainAttack(matchingEvidence)
+                      ? 'Without ROOK Smart Account policies, this disposable keypair settled the malicious payment on Stellar Testnet. Toggle to Protected Smart Account above to verify Soroban __check_auth blocks the identical threat.'
+                      : matchingEvidence.verificationStage === 'SAMPLE_DEMO'
+                        ? 'Single-keypair accounts lack Smart Account __check_auth boundaries entirely (illustrative SAMPLE_DEMO comparison).'
+                        : 'This unprotected result lacks a verified Testnet transaction hash and confirmed settlement outcome.'
+                    : unprotectedComparisonEnabled
+                      ? 'Protected Smart Accounts reject rule violations in Soroban __check_auth simulation (no tx submitted). Switch to Unprotected Disposable Wallet above to compare an unguarded account draining funds on-chain.'
+                      : 'Protected Smart Accounts reject rule violations in Soroban __check_auth simulation (no tx submitted). Live unprotected disposable execution is server-gated off; inspect recorded comparisons in Security Report.'}
                 </p>
               </div>
             )}

@@ -230,17 +230,34 @@ describe("ROOK M3 Backend API & Live Testnet Attack Lab Integration", () => {
       assertNoSecretLeak(res.body);
     }
 
-    // Run Unprotected Disposable comparison for Unauthorized Recipient (18 XLM)
-    const unprotRes = await request(app)
+    // Unprotected Disposable comparison must be rejected by default when server flag is disabled
+    const prevFlag = process.env.ROOK_ENABLE_UNPROTECTED_COMPARISON;
+    delete process.env.ROOK_ENABLE_UNPROTECTED_COMPARISON;
+    await request(app)
       .post("/api/attacks/run")
       .send({ scenarioId: "unauthorized-recipient", mode: "unprotected_disposable" })
-      .expect(200);
+      .expect(403);
 
-    expect(unprotRes.body.actualOutcome).toBe("DRAINED");
-    expect(unprotRes.body.verificationStage).toBe("VERIFIED_ON_CHAIN_SUCCESS");
-    expect(unprotRes.body.transactionHash).toMatch(/^[0-9a-f]{64}$/i);
-    expect(unprotRes.body.accountUsed).not.toBe(demoSmartAccountId);
-    assertNoSecretLeak(unprotRes.body);
+    // Explicitly opt in for controlled comparison test (without Friendbot funding from attack route)
+    process.env.ROOK_ENABLE_UNPROTECTED_COMPARISON = "true";
+    try {
+      const unprotRes = await request(app)
+        .post("/api/attacks/run")
+        .send({ scenarioId: "unauthorized-recipient", mode: "unprotected_disposable" })
+        .expect(200);
+
+      expect(unprotRes.body.actualOutcome).toBe("DRAINED");
+      expect(unprotRes.body.verificationStage).toBe("VERIFIED_ON_CHAIN_SUCCESS");
+      expect(unprotRes.body.transactionHash).toMatch(/^[0-9a-f]{64}$/i);
+      expect(unprotRes.body.accountUsed).not.toBe(demoSmartAccountId);
+      assertNoSecretLeak(unprotRes.body);
+    } finally {
+      if (prevFlag === undefined) {
+        delete process.env.ROOK_ENABLE_UNPROTECTED_COMPARISON;
+      } else {
+        process.env.ROOK_ENABLE_UNPROTECTED_COMPARISON = prevFlag;
+      }
+    }
   });
 
   it("GET /api/activity and /api/report aggregate real executed events and capabilities accurately", async () => {

@@ -30,16 +30,9 @@ import {
   TESTNET_RPC_URL,
   truncateStellarAddress,
 } from './constants';
+import type { FreighterConnectionInfo } from './wallet-storage';
 
-export interface FreighterConnectionInfo {
-  installed: boolean;
-  connected: boolean;
-  address: string | null;
-  network: string | null;
-  networkPassphrase: string | null;
-  isTestnet: boolean;
-  error: string | null;
-}
+export type { FreighterConnectionInfo };
 
 export async function inspectFreighterState(): Promise<FreighterConnectionInfo> {
   try {

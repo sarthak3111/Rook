@@ -29,8 +29,11 @@ export type AttackScenarioId =
   | 'per-tx-limit'
   | 'permission-escalation';
 
+export type GateEvaluationState = 'blocked' | 'passed' | 'not_reached' | 'would_reject' | 'bypassed';
+
 export interface GateEvaluation {
   blocked: boolean;
+  state?: GateEvaluationState;
   detail: string;
   status: string;
 }

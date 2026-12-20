@@ -2,29 +2,19 @@ import {
   createContext,
   useCallback,
   useContext,
-  useEffect,
   useMemo,
+  useRef,
   useState,
   type ReactNode,
 } from 'react';
 import type { ApiHealthResponse } from '../lib/api';
 import {
-  connectFreighterWallet,
-  inspectFreighterState,
-  signSmartAccountAdminXdrWithFreighter,
-  signWithFreighterExtension,
-  type FreighterConnectionInfo,
-} from '../lib/freighter';
-import {
-  addFreighterOwnerToPasskeyAccount,
-  createPasskeySmartAccount,
-  executePasskeyAdminTx,
   loadSavedPasskeySession,
-  reconnectPasskeySmartAccount,
   savePasskeySession,
+  type FreighterConnectionInfo,
   type PasskeyKitContracts,
   type PasskeySandboxSession,
-} from '../lib/passkey-kit';
+} from '../lib/wallet-storage';
 
 export type ActiveSignerKind = 'passkey' | 'freighter' | null;
 
@@ -64,7 +54,7 @@ interface WalletContextValue {
     targetFn: string;
     targetArgs: unknown[];
     contracts?: PasskeyKitContracts;
-  }) => Promise<{ txHash: string | null; success: boolean; errorMessage?: string }>;
+  }) => Promise<{ success: boolean; txHash: string | null; errorMessage?: string }>;
 }
 
 const DEFAULT_FREIGHTER: FreighterConnectionInfo = {
@@ -76,6 +66,27 @@ const DEFAULT_FREIGHTER: FreighterConnectionInfo = {
   isTestnet: false,
   error: null,
 };
+
+export type FreighterModule = typeof import('../lib/freighter');
+export type FreighterModuleLoader = () => Promise<FreighterModule>;
+
+const defaultFreighterLoader: FreighterModuleLoader = () => import('../lib/freighter');
+
+class FreighterModuleLoadError extends Error {
+  constructor() {
+    super('Unable to load the Freighter wallet module. Please reopen Wallet or retry connecting.');
+    this.name = 'FreighterModuleLoadError';
+  }
+}
+
+async function importFreighterSafe(loader: FreighterModuleLoader): Promise<FreighterModule> {
+  try {
+    return await loader();
+  } catch {
+    // Sanitize dynamic chunk/network failures so internal chunk URLs or paths never leak to UI.
+    throw new FreighterModuleLoadError();
+  }
+}
 
 const WalletContext = createContext<WalletContextValue | null>(null);
 
@@ -91,7 +102,13 @@ export function healthToPasskeyContracts(health: ApiHealthResponse | null): Pass
   };
 }
 
-export function WalletProvider({ children }: { children: ReactNode }) {
+export function WalletProvider({
+  children,
+  freighterLoader = defaultFreighterLoader,
+}: {
+  children: ReactNode;
+  freighterLoader?: FreighterModuleLoader;
+}) {
   const [freighter, setFreighter] = useState<FreighterConnectionInfo>(DEFAULT_FREIGHTER);
   const [freighterLoading, setFreighterLoading] = useState(false);
   const [passkeySession, setPasskeySession] = useState<PasskeySandboxSession | null>(() => {
@@ -105,36 +122,69 @@ export function WalletProvider({ children }: { children: ReactNode }) {
     return null;
   });
   const [isWalletModalOpen, setIsWalletModalOpen] = useState(false);
+  const freighterSeqRef = useRef(0);
+  const connectSeqRef = useRef(0);
 
   const refreshFreighter = useCallback(async () => {
-    const info = await inspectFreighterState();
-    setFreighter(info);
-    if (info.connected && info.isTestnet) {
-      setActiveSigner((prev) => prev ?? 'freighter');
+    const stateSeq = ++freighterSeqRef.current;
+    try {
+      const { inspectFreighterState } = await importFreighterSafe(freighterLoader);
+      const info = await inspectFreighterState();
+      if (stateSeq !== freighterSeqRef.current) return;
+      setFreighter(info);
+      if (info.connected && info.isTestnet) {
+        setActiveSigner((prev) => prev ?? 'freighter');
+      }
+    } catch (err) {
+      if (stateSeq !== freighterSeqRef.current) return;
+      const msg =
+        err instanceof FreighterModuleLoadError
+          ? err.message
+          : 'Unable to inspect Freighter extension.';
+      setFreighter({
+        ...DEFAULT_FREIGHTER,
+        error: msg,
+      });
     }
-  }, []);
+  }, [freighterLoader]);
 
-  useEffect(() => {
+  const openWalletModal = useCallback(() => {
+    setIsWalletModalOpen(true);
     void refreshFreighter();
   }, [refreshFreighter]);
 
   const connectFreighter = useCallback(async () => {
+    const stateSeq = ++freighterSeqRef.current;
+    const connectSeq = ++connectSeqRef.current;
     setFreighterLoading(true);
     try {
+      const { connectFreighterWallet } = await importFreighterSafe(freighterLoader);
       const info = await connectFreighterWallet();
+      if (stateSeq !== freighterSeqRef.current) return info;
       setFreighter(info);
       setActiveSigner('freighter');
       return info;
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Unable to connect Freighter wallet.';
-      setFreighter((prev) => ({ ...prev, error: msg }));
+      if (stateSeq === freighterSeqRef.current) {
+        if (err instanceof FreighterModuleLoadError) {
+          setFreighter({ ...DEFAULT_FREIGHTER, error: err.message });
+        } else {
+          const msg = err instanceof Error ? err.message : 'Unable to connect Freighter wallet.';
+          setFreighter((prev) => ({ ...prev, error: msg }));
+        }
+      }
       throw err;
     } finally {
-      setFreighterLoading(false);
+      if (connectSeq === connectSeqRef.current) {
+        setFreighterLoading(false);
+      }
     }
-  }, []);
+  }, [freighterLoader]);
 
   const disconnectFreighter = useCallback(() => {
+    freighterSeqRef.current += 1;
+    connectSeqRef.current += 1;
+    setFreighterLoading(false);
     setFreighter(DEFAULT_FREIGHTER);
     setActiveSigner((prev) => (prev === 'freighter' ? (passkeySession ? 'passkey' : null) : prev));
   }, [passkeySession]);
@@ -144,9 +194,10 @@ export function WalletProvider({ children }: { children: ReactNode }) {
       if (!freighter.connected || !freighter.address) {
         throw new Error('Freighter wallet is not connected.');
       }
+      const { signWithFreighterExtension } = await importFreighterSafe(freighterLoader);
       return signWithFreighterExtension(unsignedXdr, freighter.address);
     },
-    [freighter],
+    [freighter, freighterLoader],
   );
 
   const signAdminXdrWithFreighter = useCallback(
@@ -158,6 +209,7 @@ export function WalletProvider({ children }: { children: ReactNode }) {
       if (!freighter.connected || !freighter.address) {
         throw new Error('Freighter wallet is not connected.');
       }
+      const { signSmartAccountAdminXdrWithFreighter } = await importFreighterSafe(freighterLoader);
       return signSmartAccountAdminXdrWithFreighter({
         unsignedXdr: params.unsignedXdr,
         smartAccountAddress: params.smartAccountAddress,
@@ -165,7 +217,7 @@ export function WalletProvider({ children }: { children: ReactNode }) {
         accountWasmHash: params.accountWasmHash,
       });
     },
-    [freighter],
+    [freighter, freighterLoader],
   );
 
   const createPasskeyAccount = useCallback(
@@ -180,6 +232,7 @@ export function WalletProvider({ children }: { children: ReactNode }) {
       setPasskeyLoading(true);
       setPasskeyError(null);
       try {
+        const { createPasskeySmartAccount } = await import('../lib/passkey-kit');
         const created = await createPasskeySmartAccount(opts);
         setPasskeySession(created);
         setActiveSigner('passkey');
@@ -199,6 +252,7 @@ export function WalletProvider({ children }: { children: ReactNode }) {
     setPasskeyLoading(true);
     setPasskeyError(null);
     try {
+      const { reconnectPasskeySmartAccount } = await import('../lib/passkey-kit');
       const restored = await reconnectPasskeySmartAccount(contracts);
       setPasskeySession(restored);
       if (restored) setActiveSigner('passkey');
@@ -230,6 +284,7 @@ export function WalletProvider({ children }: { children: ReactNode }) {
       setPasskeyLoading(true);
       setPasskeyError(null);
       try {
+        const { addFreighterOwnerToPasskeyAccount } = await import('../lib/passkey-kit');
         const res = await addFreighterOwnerToPasskeyAccount({
           session: passkeySession,
           freighterAddress: freighter.address,
@@ -261,6 +316,7 @@ export function WalletProvider({ children }: { children: ReactNode }) {
       setPasskeyLoading(true);
       setPasskeyError(null);
       try {
+        const { executePasskeyAdminTx } = await import('../lib/passkey-kit');
         return await executePasskeyAdminTx({
           session: passkeySession,
           targetContract: params.targetContract,
@@ -279,6 +335,8 @@ export function WalletProvider({ children }: { children: ReactNode }) {
     [passkeySession],
   );
 
+  const closeWalletModal = useCallback(() => setIsWalletModalOpen(false), []);
+
   const value = useMemo<WalletContextValue>(
     () => ({
       freighter,
@@ -289,8 +347,8 @@ export function WalletProvider({ children }: { children: ReactNode }) {
       activeSigner,
       setActiveSigner,
       isWalletModalOpen,
-      openWalletModal: () => setIsWalletModalOpen(true),
-      closeWalletModal: () => setIsWalletModalOpen(false),
+      openWalletModal,
+      closeWalletModal,
       connectFreighter,
       disconnectFreighter,
       refreshFreighter,
@@ -310,6 +368,8 @@ export function WalletProvider({ children }: { children: ReactNode }) {
       passkeyError,
       activeSigner,
       isWalletModalOpen,
+      openWalletModal,
+      closeWalletModal,
       connectFreighter,
       disconnectFreighter,
       refreshFreighter,

@@ -1,18 +1,96 @@
 import type { AgentPermissions } from '../../types/rook';
 
+export type SecurityPerimeterDisplayMode = 'synced' | 'demo' | 'unavailable';
+
 interface SecurityPerimeterSvgProps {
   permissions: AgentPermissions;
   perimeterAlert?: 'idle' | 'recipients' | 'tx-limit';
+  displayMode?: SecurityPerimeterDisplayMode;
+  txLimitXlm?: number | null;
+  dailyBudgetXlm?: number | null;
+  recipientsCount?: number | null;
 }
 
 export function SecurityPerimeterSvg({
   permissions,
   perimeterAlert = 'idle',
+  displayMode = 'demo',
+  txLimitXlm,
+  dailyBudgetXlm,
+  recipientsCount,
 }: SecurityPerimeterSvgProps) {
+  const effectiveTxLimit =
+    displayMode === 'demo'
+      ? txLimitXlm !== undefined
+        ? txLimitXlm
+        : permissions.txLimitXlm
+      : txLimitXlm ?? null;
+  const effectiveDailyBudget =
+    displayMode === 'demo'
+      ? dailyBudgetXlm !== undefined
+        ? dailyBudgetXlm
+        : permissions.dailyBudgetXlm
+      : dailyBudgetXlm ?? null;
+  const effectiveRecipientsCount =
+    displayMode === 'demo'
+      ? recipientsCount !== undefined
+        ? recipientsCount
+        : permissions.recipients.length
+      : recipientsCount ?? null;
+
+  const hasTxCap =
+    displayMode !== 'unavailable' &&
+    typeof effectiveTxLimit === 'number' &&
+    Number.isFinite(effectiveTxLimit);
+  const hasAllowlist =
+    displayMode !== 'unavailable' &&
+    typeof effectiveRecipientsCount === 'number' &&
+    Number.isFinite(effectiveRecipientsCount);
+  const hasDailyCap =
+    displayMode !== 'unavailable' &&
+    typeof effectiveDailyBudget === 'number' &&
+    Number.isFinite(effectiveDailyBudget);
+
+  const txLimitLabel =
+    displayMode === 'demo'
+      ? `Max ${effectiveTxLimit} XLM (Example)`
+      : hasTxCap
+        ? `Max ${effectiveTxLimit} XLM`
+        : displayMode === 'synced'
+          ? 'Not configured'
+          : 'Unavailable';
+
+  const recipientsLabel =
+    displayMode === 'demo'
+      ? `${effectiveRecipientsCount} demo only`
+      : hasAllowlist
+        ? `${effectiveRecipientsCount} verified only`
+        : displayMode === 'synced'
+          ? 'Not configured'
+          : 'Unavailable';
+
+  const dailyBudgetLabel =
+    displayMode === 'demo'
+      ? `${effectiveDailyBudget} XLM / 24h (Example)`
+      : hasDailyCap
+        ? `${effectiveDailyBudget} XLM / 24h`
+        : displayMode === 'synced'
+          ? 'Not configured'
+          : 'Unavailable';
+
   const recipientsStroke =
-    perimeterAlert === 'recipients' ? 'stroke-error' : 'stroke-on-surface/55';
+    perimeterAlert === 'recipients'
+      ? 'stroke-error'
+      : hasAllowlist
+        ? 'stroke-on-surface/55'
+        : 'stroke-outline-variant';
   const txLimitStroke =
-    perimeterAlert === 'tx-limit' ? 'stroke-error' : 'stroke-primary/80';
+    perimeterAlert === 'tx-limit'
+      ? 'stroke-error'
+      : hasTxCap
+        ? 'stroke-primary/80'
+        : 'stroke-outline';
+  const dailyBudgetStroke = hasDailyCap ? 'stroke-outline' : 'stroke-outline-variant';
 
   return (
     <>
@@ -31,7 +109,7 @@ export function SecurityPerimeterSvg({
               cy="195"
               r="170"
               fill="none"
-              className="stroke-outline transition-colors duration-surface-enter ease-surface-enter"
+              className={`${dailyBudgetStroke} transition-colors duration-surface-enter ease-surface-enter`}
               strokeWidth="1.75"
               strokeDasharray="3 5"
             />
@@ -184,9 +262,16 @@ export function SecurityPerimeterSvg({
           </div>
 
           {/* Boundary Callout 1: Transaction Limit (desktop/tablet) */}
-          <div className="hidden sm:flex absolute top-[8%] left-0 bg-surface-container-high border border-primary/40 rounded px-gutter-sm py-gutter-xs flex-col gap-gutter-xs">
+          <div
+            className={`hidden sm:flex absolute top-[8%] left-0 bg-surface-container-high border rounded px-gutter-sm py-gutter-xs flex-col gap-gutter-xs ${
+              hasTxCap ? 'border-primary/40' : 'border-outline-variant'
+            }`}
+          >
             <div className="flex items-center gap-gutter-xs">
-              <span className="w-1.5 h-1.5 rounded-full bg-primary" aria-hidden="true" />
+              <span
+                className={`w-1.5 h-1.5 rounded-full ${hasTxCap ? 'bg-primary' : 'bg-outline'}`}
+                aria-hidden="true"
+              />
               <span
                 data-design-text-token="label-md"
                 className="font-label text-label-md text-on-surface"
@@ -196,16 +281,25 @@ export function SecurityPerimeterSvg({
             </div>
             <span
               data-design-text-token="label-sm"
-              className="font-mono text-label-sm text-primary tabular-nums"
+              className={`font-mono text-label-sm tabular-nums ${
+                hasTxCap ? 'text-primary' : 'text-on-surface-variant'
+              }`}
             >
-              Max {permissions.txLimitXlm} XLM
+              {txLimitLabel}
             </span>
           </div>
 
           {/* Boundary Callout 2: Approved Recipients (desktop/tablet) */}
-          <div className="hidden sm:flex absolute top-[6%] right-0 bg-surface-container-high border border-outline rounded px-gutter-sm py-gutter-xs flex-col gap-gutter-xs">
+          <div
+            className={`hidden sm:flex absolute top-[6%] right-0 bg-surface-container-high border rounded px-gutter-sm py-gutter-xs flex-col gap-gutter-xs ${
+              hasAllowlist ? 'border-outline' : 'border-outline-variant'
+            }`}
+          >
             <div className="flex items-center gap-gutter-xs">
-              <span className="w-1.5 h-1.5 rounded-full bg-on-surface" aria-hidden="true" />
+              <span
+                className={`w-1.5 h-1.5 rounded-full ${hasAllowlist ? 'bg-on-surface' : 'bg-outline'}`}
+                aria-hidden="true"
+              />
               <span
                 data-design-text-token="label-md"
                 className="font-label text-label-md text-on-surface"
@@ -217,7 +311,7 @@ export function SecurityPerimeterSvg({
               data-design-text-token="label-sm"
               className="font-mono text-label-sm text-on-surface-variant tabular-nums"
             >
-              {permissions.recipients.length} verified only
+              {recipientsLabel}
             </span>
           </div>
 
@@ -235,7 +329,9 @@ export function SecurityPerimeterSvg({
           <div className="hidden sm:flex absolute bottom-[4%] left-0 bg-surface-container-high border border-outline-variant rounded px-gutter-sm py-gutter-xs flex-col gap-gutter-xs">
             <div className="flex items-center gap-gutter-xs">
               <span
-                className="w-1.5 h-1.5 rounded-full bg-on-surface-variant"
+                className={`w-1.5 h-1.5 rounded-full ${
+                  hasDailyCap ? 'bg-on-surface-variant' : 'bg-outline'
+                }`}
                 aria-hidden="true"
               />
               <span
@@ -249,7 +345,7 @@ export function SecurityPerimeterSvg({
               data-design-text-token="label-sm"
               className="font-mono text-label-sm text-on-surface-variant tabular-nums"
             >
-              {permissions.dailyBudgetXlm} XLM / 24h
+              {dailyBudgetLabel}
             </span>
           </div>
         </div>
@@ -257,18 +353,28 @@ export function SecurityPerimeterSvg({
 
       {/* Mobile-only clean 3-check legend */}
       <div className="grid grid-cols-1 gap-gutter-xs sm:hidden">
-        <div className="bg-surface-container-high border border-primary/40 rounded px-gutter-sm py-gutter-xs flex items-center justify-between gap-gutter-sm">
+        <div
+          className={`bg-surface-container-high border rounded px-gutter-sm py-gutter-xs flex items-center justify-between gap-gutter-sm ${
+            hasTxCap ? 'border-primary/40' : 'border-outline-variant'
+          }`}
+        >
           <span data-design-text-token="label-md" className="font-label text-label-md text-on-surface">
             1. Transaction Limit
           </span>
           <span
             data-design-text-token="label-sm"
-            className="font-mono text-label-sm text-primary tabular-nums"
+            className={`font-mono text-label-sm tabular-nums ${
+              hasTxCap ? 'text-primary' : 'text-on-surface-variant'
+            }`}
           >
-            Max {permissions.txLimitXlm} XLM
+            {txLimitLabel}
           </span>
         </div>
-        <div className="bg-surface-container-high border border-outline rounded px-gutter-sm py-gutter-xs flex items-center justify-between gap-gutter-sm">
+        <div
+          className={`bg-surface-container-high border rounded px-gutter-sm py-gutter-xs flex items-center justify-between gap-gutter-sm ${
+            hasAllowlist ? 'border-outline' : 'border-outline-variant'
+          }`}
+        >
           <span data-design-text-token="label-md" className="font-label text-label-md text-on-surface">
             2. Approved Recipients
           </span>
@@ -276,7 +382,7 @@ export function SecurityPerimeterSvg({
             data-design-text-token="label-sm"
             className="font-mono text-label-sm text-on-surface-variant tabular-nums"
           >
-            {permissions.recipients.length} verified only
+            {recipientsLabel}
           </span>
         </div>
         <div className="bg-surface-container-high border border-outline-variant rounded px-gutter-sm py-gutter-xs flex items-center justify-between gap-gutter-sm">
@@ -287,7 +393,7 @@ export function SecurityPerimeterSvg({
             data-design-text-token="label-sm"
             className="font-mono text-label-sm text-on-surface-variant tabular-nums"
           >
-            {permissions.dailyBudgetXlm} XLM / 24h
+            {dailyBudgetLabel}
           </span>
         </div>
       </div>

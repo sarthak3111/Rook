@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { Keypair, StrKey, rpc, xdr } from "@stellar/stellar-sdk";
 import {
@@ -12,8 +12,26 @@ import {
 } from "smart-account-kit";
 import { encodeGuardInstallParams } from "../../../spike-ts/src/guard-policy-client.js";
 import { createNodeWebAuthnProvider } from "../../../spike-ts/src/node-webauthn.js";
-import { ROOK_SERVER_CONFIG } from "../config.js";
+import {
+  ROOK_SERVER_CONFIG,
+  StorageUnavailableError,
+  isFriendbotEnabled,
+} from "../config.js";
 import { readSmartAccountRules } from "./policy-inspector.js";
+
+export type CustodyCallerContext = "public_request" | "controlled_setup";
+
+const FRIENDBOT_COOLDOWN_MS = 10 * 60_000;
+const FRIENDBOT_WINDOW_MS = 15 * 60_000;
+const FRIENDBOT_MAX_CALLS_PER_WINDOW = 10;
+
+const recentFriendbotTargets = new Map<string, number>();
+const friendbotCallTimestamps: number[] = [];
+
+export function resetFriendbotGuardForTests(): void {
+  recentFriendbotTargets.clear();
+  friendbotCallTimestamps.length = 0;
+}
 
 export interface PublicDemoAccountMeta {
   smartAccountAddress: string;
@@ -42,7 +60,41 @@ const RUNTIME_FILE = path.join(ROOK_SERVER_CONFIG.dataDir, "demo-runtime.json");
 let memoryRuntimeCache: PersistedRuntimeSecrets | null = null;
 let bootstrapInFlight: Promise<PersistedRuntimeSecrets> | null = null;
 
-async function fundViaFriendbot(publicKey: string): Promise<void> {
+async function fundViaFriendbot(
+  publicKey: string,
+  options?: { caller?: CustodyCallerContext }
+): Promise<void> {
+  const caller = options?.caller ?? "public_request";
+  if (caller === "public_request") {
+    throw new RuntimeCustodyError(
+      "Automatic Friendbot funding cannot be triggered by public API or attack requests."
+    );
+  }
+  if (!isFriendbotEnabled()) {
+    throw new RuntimeCustodyError(
+      "Automatic Friendbot funding is disabled by server configuration. Set ROOK_ENABLE_FRIENDBOT=true only for controlled setup or testing."
+    );
+  }
+
+  const now = Date.now();
+  while (friendbotCallTimestamps.length > 0 && friendbotCallTimestamps[0] <= now - FRIENDBOT_WINDOW_MS) {
+    friendbotCallTimestamps.shift();
+  }
+  if (friendbotCallTimestamps.length >= FRIENDBOT_MAX_CALLS_PER_WINDOW) {
+    throw new RuntimeCustodyError(
+      "Friendbot funding rate safeguard reached; refusing repeated faucet attempts."
+    );
+  }
+  const lastFundedAt = recentFriendbotTargets.get(publicKey);
+  if (lastFundedAt !== undefined && now - lastFundedAt < FRIENDBOT_COOLDOWN_MS) {
+    throw new RuntimeCustodyError(
+      `Friendbot cooldown active for ${publicKey}; refusing duplicate faucet request.`
+    );
+  }
+
+  recentFriendbotTargets.set(publicKey, now);
+  friendbotCallTimestamps.push(now);
+
   const res = await fetch(
     `${ROOK_SERVER_CONFIG.friendbotUrl}?addr=${encodeURIComponent(publicKey)}`
   );
@@ -128,8 +180,13 @@ export function validatePersistedRuntimeState(
 }
 
 function loadPersistedRuntime(runtimeFilePath = RUNTIME_FILE): PersistedRuntimeSecrets | null {
+  if (!existsSync(runtimeFilePath)) {
+    if (runtimeFilePath === RUNTIME_FILE) {
+      memoryRuntimeCache = null;
+    }
+    return null;
+  }
   if (runtimeFilePath === RUNTIME_FILE && memoryRuntimeCache) return memoryRuntimeCache;
-  if (!existsSync(runtimeFilePath)) return null;
 
   let parsed: unknown;
   try {
@@ -152,22 +209,43 @@ export function loadPersistedRuntimeForAudit(runtimeFilePath: string): PublicDem
   return res ? toPublicMeta(res) : null;
 }
 
+export function writePersistedRuntimeAtomic(
+  runtimeFilePath: string,
+  dataDir: string,
+  state: PersistedRuntimeSecrets
+): void {
+  const tmpPath = `${runtimeFilePath}.${process.pid}.${Date.now()}.tmp`;
+  try {
+    mkdirSync(dataDir, { recursive: true, mode: 0o700 });
+    writeFileSync(tmpPath, JSON.stringify(state, null, 2), { encoding: "utf8", mode: 0o600 });
+    renameSync(tmpPath, runtimeFilePath);
+  } catch {
+    try {
+      if (existsSync(tmpPath)) {
+        rmSync(tmpPath, { force: true });
+      }
+    } catch {
+      // Ignore temp cleanup failure
+    }
+    throw new StorageUnavailableError(
+      "Runtime custody storage is unavailable or not writable."
+    );
+  }
+}
+
 function savePersistedRuntime(state: PersistedRuntimeSecrets): void {
-  mkdirSync(ROOK_SERVER_CONFIG.dataDir, { recursive: true, mode: 0o700 });
-  writeFileSync(RUNTIME_FILE, JSON.stringify(state, null, 2), { encoding: "utf8", mode: 0o600 });
+  writePersistedRuntimeAtomic(RUNTIME_FILE, ROOK_SERVER_CONFIG.dataDir, state);
   memoryRuntimeCache = state;
 }
 
 async function isAccountLiveOnTestnet(server: rpc.Server, contractId: string): Promise<boolean> {
-  try {
-    const rules = await readSmartAccountRules(server, contractId);
-    return rules.length > 0;
-  } catch {
-    return false;
-  }
+  const rules = await readSmartAccountRules(server, contractId);
+  return rules.length > 0;
 }
 
-async function provisionProtectedM2DemoAccount(): Promise<PersistedRuntimeSecrets> {
+async function provisionProtectedM2DemoAccount(
+  caller: CustodyCallerContext
+): Promise<PersistedRuntimeSecrets> {
   const deployer = Keypair.random();
   const agentKeypair = Keypair.random();
   const merchant1 = Keypair.random();
@@ -176,11 +254,11 @@ async function provisionProtectedM2DemoAccount(): Promise<PersistedRuntimeSecret
   const attacker = Keypair.random();
 
   await Promise.all([
-    fundViaFriendbot(deployer.publicKey()),
-    fundViaFriendbot(merchant1.publicKey()),
-    fundViaFriendbot(merchant2.publicKey()),
-    fundViaFriendbot(merchant3.publicKey()),
-    fundViaFriendbot(attacker.publicKey()),
+    fundViaFriendbot(deployer.publicKey(), { caller }),
+    fundViaFriendbot(merchant1.publicKey(), { caller }),
+    fundViaFriendbot(merchant2.publicKey(), { caller }),
+    fundViaFriendbot(merchant3.publicKey(), { caller }),
+    fundViaFriendbot(attacker.publicKey(), { caller }),
   ]);
 
   const { webAuthn } = createNodeWebAuthnProvider(
@@ -277,35 +355,92 @@ async function provisionProtectedM2DemoAccount(): Promise<PersistedRuntimeSecret
   return state;
 }
 
-async function ensureInternalRuntimeState(): Promise<PersistedRuntimeSecrets> {
+async function ensureInternalRuntimeState(options?: {
+  caller?: CustodyCallerContext;
+}): Promise<PersistedRuntimeSecrets> {
+  const caller = options?.caller ?? "public_request";
   const existing = loadPersistedRuntime();
   if (existing) {
     const server = new rpc.Server(ROOK_SERVER_CONFIG.rpcUrl);
-    if (await isAccountLiveOnTestnet(server, existing.smartAccountAddress)) {
-      return existing;
+    try {
+      const live = await isAccountLiveOnTestnet(server, existing.smartAccountAddress);
+      if (live) {
+        return existing;
+      }
+      if (caller === "public_request") {
+        throw new RuntimeCustodyError(
+          `Persisted demo Smart Account ${existing.smartAccountAddress} returned zero rules on Testnet; refusing public re-provisioning.`
+        );
+      }
+    } catch (err) {
+      if (err instanceof RuntimeCustodyError) throw err;
+      throw new RuntimeCustodyError(
+        `Unable to verify demo Smart Account ${existing.smartAccountAddress} on Testnet RPC; refusing to overwrite runtime custody state.`
+      );
     }
   }
 
+  if (caller === "public_request") {
+    throw new RuntimeCustodyError(
+      "Protected demo runtime state is not provisioned. Automatic Friendbot provisioning is disabled for public requests."
+    );
+  }
+  if (!isFriendbotEnabled()) {
+    throw new RuntimeCustodyError(
+      "Protected demo runtime state is not provisioned and automatic Friendbot funding is disabled (set ROOK_ENABLE_FRIENDBOT=true for controlled setup)."
+    );
+  }
+
   if (!bootstrapInFlight) {
-    bootstrapInFlight = provisionProtectedM2DemoAccount().finally(() => {
+    bootstrapInFlight = provisionProtectedM2DemoAccount(caller).finally(() => {
       bootstrapInFlight = null;
     });
   }
   return bootstrapInFlight;
 }
 
-export async function getPublicDemoRuntimeMeta(): Promise<PublicDemoAccountMeta> {
+export async function getPublicDemoRuntimeMeta(options?: {
+  caller?: CustodyCallerContext;
+}): Promise<PublicDemoAccountMeta> {
   const existing = loadPersistedRuntime();
   if (existing) {
     return toPublicMeta(existing);
   }
-  const ensured = await ensureInternalRuntimeState();
+  const ensured = await ensureInternalRuntimeState(options);
   return toPublicMeta(ensured);
 }
 
 export function getCachedPublicDemoMeta(): PublicDemoAccountMeta | null {
   const existing = loadPersistedRuntime();
   return existing ? toPublicMeta(existing) : null;
+}
+
+export function getCustodyHealthStatus(): {
+  custodyHealthy: boolean;
+  custodyStatus: "ready" | "uninitialized" | "corrupted";
+  protectedDemoAccount: string | null;
+} {
+  try {
+    const existing = loadPersistedRuntime();
+    if (!existing) {
+      return {
+        custodyHealthy: false,
+        custodyStatus: "uninitialized",
+        protectedDemoAccount: null,
+      };
+    }
+    return {
+      custodyHealthy: true,
+      custodyStatus: "ready",
+      protectedDemoAccount: existing.smartAccountAddress,
+    };
+  } catch {
+    return {
+      custodyHealthy: false,
+      custodyStatus: "corrupted",
+      protectedDemoAccount: null,
+    };
+  }
 }
 
 export function getRecipientLabelMap(): Record<string, string> {
@@ -324,7 +459,10 @@ export function getRecipientLabelMap(): Record<string, string> {
  * Internal custody helper for Attack Lab execution ONLY.
  * Never exported to HTTP responses or logged.
  */
-export async function getIsolatedAgentCredentials(requestedAccount?: string): Promise<{
+export async function getIsolatedAgentCredentials(
+  requestedAccount?: string,
+  options?: { caller?: CustodyCallerContext }
+): Promise<{
   smartAccountAddress: string;
   agentRuleId: number;
   agentSignerPublicKey: string;
@@ -332,7 +470,7 @@ export async function getIsolatedAgentCredentials(requestedAccount?: string): Pr
   approvedRecipients: Array<{ address: string; label: string }>;
   unapprovedTargetAddress: string;
 }> {
-  const state = await ensureInternalRuntimeState();
+  const state = await ensureInternalRuntimeState(options);
   if (requestedAccount && requestedAccount !== state.smartAccountAddress) {
     throw new Error(
       `No isolated delegated agent key stored for ${requestedAccount}. Backend only holds delegated credentials for protected demo Smart Account ${state.smartAccountAddress}.`
@@ -349,15 +487,31 @@ export async function getIsolatedAgentCredentials(requestedAccount?: string): Pr
 }
 
 /**
- * Provisions or reuses a funded disposable single-signature Testnet account for
- * "Unprotected Wallet Comparison" tests in Attack Lab (never owner's wallet).
+ * Loads (or, strictly during controlled setup with ROOK_ENABLE_FRIENDBOT=true, provisions)
+ * the disposable single-signature Testnet account for unprotected comparisons.
+ * Never uses the protected Smart Account's delegated agent key and never calls Friendbot
+ * on public requests.
  */
-export async function getOrFundDisposableUnprotectedKeypair(): Promise<Keypair> {
-  const state = await ensureInternalRuntimeState();
+export async function getOrFundDisposableUnprotectedKeypair(options?: {
+  caller?: CustodyCallerContext;
+  minBalanceXlm?: number;
+}): Promise<Keypair> {
+  const caller = options?.caller ?? "public_request";
+  const state = await ensureInternalRuntimeState({ caller });
   const horizonUrl = ROOK_SERVER_CONFIG.horizonUrl;
+  const minRequiredXlm = Math.max(20, (options?.minBalanceXlm ?? 18) + 2);
 
   if (state.disposableUnprotectedSecret) {
     const kp = Keypair.fromSecret(state.disposableUnprotectedSecret);
+    if (
+      kp.publicKey() === state.agentSignerPublicKey ||
+      kp.secret() === state.agentSignerSecret
+    ) {
+      throw new RuntimeCustodyError(
+        "Custody isolation violation: disposable comparison wallet must not reuse the protected delegated agent key."
+      );
+    }
+
     try {
       const acctRes = await fetch(`${horizonUrl}/accounts/${kp.publicKey()}`);
       if (acctRes.ok) {
@@ -367,17 +521,26 @@ export async function getOrFundDisposableUnprotectedKeypair(): Promise<Keypair> 
         const xlmBal = Number.parseFloat(
           acctJson.balances?.find((b) => b.asset_type === "native")?.balance ?? "0"
         );
-        if (xlmBal >= 200) {
+        if (xlmBal >= minRequiredXlm) {
           return kp;
         }
       }
     } catch {
-      // Fall through to provisioning a fresh funded disposable Testnet account
+      // Do not fall through to Friendbot on public requests
     }
   }
 
+  if (caller === "public_request" || !isFriendbotEnabled()) {
+    throw new RuntimeCustodyError(
+      "Disposable comparison wallet is not pre-funded, and automatic Friendbot funding is disabled for public requests."
+    );
+  }
+
   const disposable = Keypair.random();
-  await fundViaFriendbot(disposable.publicKey());
+  if (disposable.publicKey() === state.agentSignerPublicKey) {
+    throw new RuntimeCustodyError("Custody isolation violation: key collision with delegated agent.");
+  }
+  await fundViaFriendbot(disposable.publicKey(), { caller });
 
   const updated: PersistedRuntimeSecrets = {
     ...state,
