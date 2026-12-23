@@ -315,7 +315,7 @@ If you discover a security issue, avoid publishing exploit details involving rea
 
 ## License
 
-No license has been specified yet. Add the project's chosen license before treating this repository as open source. Until a license file is present, all rights are reserved by the copyright holder.
+This project is licensed under the MIT License. See [LICENSE](LICENSE) for details.
 
 ---
 
