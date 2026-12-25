@@ -179,12 +179,15 @@ describe("ROOK Stage B2 — Storage Hardening & Vercel SPA Routing", () => {
       const { createRookApp } = await import("../src/app.js");
       const app = createRookApp();
 
-      // 1. Corrupted demo-runtime.json -> storageHealthy: true, custodyHealthy: false
+      // 1. Corrupted demo-runtime.json -> storageHealthy: true, custodyHealthy: false, HTTP 503 + serviceDegraded: true
       writeFileSync(path.join(volDir, "demo-runtime.json"), "{ invalid-json", "utf8");
-      const corruptRes = await request(app).get("/api/health").expect(200);
+      const corruptRes = await request(app).get("/api/health").expect(503);
       expect(corruptRes.body.storageHealthy).toBe(true);
       expect(corruptRes.body.custodyHealthy).toBe(false);
       expect(corruptRes.body.custodyStatus).toBe("corrupted");
+      expect(corruptRes.body.serviceDegraded).toBe(true);
+      expect(JSON.stringify(corruptRes.body)).not.toContain(volDir);
+      expect(JSON.stringify(corruptRes.body)).not.toContain("invalid-json");
 
       // 2. Valid demo-runtime.json -> custodyHealthy: true
       const agentKp = Keypair.random();

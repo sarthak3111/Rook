@@ -69,16 +69,62 @@ export function createRookApp(options?: CreateRookAppOptions) {
   app.use("/api", createActivityRouter(readIpLimiter));
   app.use("/api", createReportRouter(readIpLimiter));
 
-  app.use((err: any, _req: express.Request, res: express.Response, _next: express.NextFunction) => {
-    const message = err?.message ?? "Internal ROOK server error";
-    const isRpcOrCustodyOutage =
-      err?.name === "RuntimeCustodyError" ||
-      err?.name === "StorageUnavailableError" ||
-      /fetch failed|ECONNREFUSED|ENOTFOUND|ETIMEDOUT|network|rpc/i.test(message);
-    res.status(isRpcOrCustodyOutage ? 503 : 500).json({
-      error: message,
+  app.use((err: any, req: express.Request, res: express.Response, _next: express.NextFunction) => {
+    const statusCandidate = Number(err?.status ?? err?.statusCode);
+    const isJsonSyntaxError =
+      err instanceof SyntaxError && statusCandidate === 400 && "body" in err;
+    if (isJsonSyntaxError) {
+      res.status(400).json({
+        error: "Invalid JSON request payload.",
+        verificationStage: "LOCAL_VALIDATION_REJECTION",
+      });
+      return;
+    }
+
+    const errName = typeof err?.name === "string" ? err.name : "Error";
+    if (errName === "StorageUnavailableError" || errName === "RuntimeCustodyError") {
+      console.error(
+        `[ROOK server] service unavailable name=${errName} method=${req.method} path=${req.path}`
+      );
+      res.status(503).json({
+        error:
+          errName === "StorageUnavailableError"
+            ? "Runtime storage is temporarily unavailable."
+            : "Protected demo runtime custody is unavailable.",
+        verificationStage: "LOCAL_VALIDATION_REJECTION",
+        serviceDegraded: true,
+      });
+      return;
+    }
+
+    const safeStatusMessages: Record<number, string> = {
+      400: "Bad request.",
+      401: "Unauthorized.",
+      403: "Forbidden.",
+      404: "Resource not found.",
+      409: "Conflict.",
+      429: "Too many requests. Please retry shortly.",
+      503: "Service temporarily unavailable.",
+    };
+    if (Number.isInteger(statusCandidate) && statusCandidate in safeStatusMessages) {
+      console.error(
+        `[ROOK server] request error status=${statusCandidate} name=${errName} method=${req.method} path=${req.path}`
+      );
+      res.status(statusCandidate).json({
+        error: safeStatusMessages[statusCandidate],
+        verificationStage: "LOCAL_VALIDATION_REJECTION",
+        ...(statusCandidate === 503 ? { serviceDegraded: true } : {}),
+      });
+      return;
+    }
+
+    console.error(
+      `[ROOK server] unhandled error name=${errName} method=${req.method} path=${req.path}`
+    );
+    res.status(500).json({
+      error: "Internal server error.",
       verificationStage: "LOCAL_VALIDATION_REJECTION",
-      serviceDegraded: isRpcOrCustodyOutage,
+      serviceDegraded: false,
     });
   });
 

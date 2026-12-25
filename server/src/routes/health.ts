@@ -23,6 +23,9 @@ healthRouter.get("/health", (_req, res) => {
         protectedDemoAccount: null,
       };
 
+  const custodyCorrupted = custodyCheck.custodyStatus === "corrupted";
+  const isDegraded = !storageCheck.healthy || custodyCorrupted;
+
   const payload: HealthResponse & {
     storageHealthy: boolean;
     storageStatus: "ok" | "missing" | "not_directory" | "unwritable";
@@ -63,9 +66,9 @@ healthRouter.get("/health", (_req, res) => {
     custodyStatus: custodyCheck.custodyStatus,
     unprotectedComparisonEnabled: isUnprotectedComparisonEnabled(),
     friendbotAutoEnabled: isFriendbotEnabled(),
-    serviceDegraded: !storageCheck.healthy,
+    serviceDegraded: isDegraded,
     timestamp: new Date().toISOString(),
   };
 
-  res.status(storageCheck.healthy ? 200 : 503).json(payload);
+  res.status(isDegraded ? 503 : 200).json(payload);
 });

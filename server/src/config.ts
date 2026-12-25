@@ -44,14 +44,113 @@ export const REPO_ROOT = path.resolve(SERVER_ROOT, "..");
 
 dotenv.config({ path: path.join(REPO_ROOT, ".env") });
 
+export const ALLOWED_TESTNET_RPC_HOSTS: ReadonlySet<string> = new Set([
+  "soroban-testnet.stellar.org",
+]);
+export const ALLOWED_TESTNET_HORIZON_HOSTS: ReadonlySet<string> = new Set([
+  "horizon-testnet.stellar.org",
+]);
+export const ALLOWED_TESTNET_FRIENDBOT_HOSTS: ReadonlySet<string> = new Set([
+  "friendbot.stellar.org",
+]);
+
+const FORBIDDEN_MAINNET_HOSTS: ReadonlySet<string> = new Set([
+  "horizon.stellar.org",
+  "rpc.stellar.org",
+  "mainnet.stellar.org",
+  "soroban-mainnet.stellar.org",
+  "pubnet.stellar.org",
+]);
+
+/**
+ * Strictly validates a Stellar Testnet endpoint URL without network calls or secret echoing:
+ * - Rejects empty/whitespace-only or unparseable URLs.
+ * - Requires HTTPS protocol.
+ * - Rejects embedded username/password credentials.
+ * - Rejects non-default ports.
+ * - Rejects query strings and fragments.
+ * - Rejects unexpected paths (allows root "/" with or without trailing slash).
+ * - Rejects known Mainnet/Pubnet hosts and requires exact allowlist membership.
+ */
+export function validateStellarTestnetUrl(
+  envName: string,
+  raw: string,
+  allowedHosts: ReadonlySet<string>
+): string {
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    throw new Error(`Invalid ${envName} configuration: URL must not be empty.`);
+  }
+
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    throw new Error(`Invalid ${envName} configuration: must be a valid HTTPS URL.`);
+  }
+
+  if (parsed.protocol !== "https:") {
+    throw new Error(`Invalid ${envName} configuration: only https:// endpoints are permitted.`);
+  }
+
+  if (parsed.username !== "" || parsed.password !== "") {
+    throw new Error(
+      `Invalid ${envName} configuration: embedded credentials are forbidden in endpoint URLs.`
+    );
+  }
+
+  if (parsed.port !== "") {
+    throw new Error(
+      `Invalid ${envName} configuration: non-default ports are not permitted.`
+    );
+  }
+
+  if (parsed.search !== "" || parsed.hash !== "") {
+    throw new Error(
+      `Invalid ${envName} configuration: query strings and URL fragments are not permitted.`
+    );
+  }
+
+  if (parsed.pathname !== "/") {
+    throw new Error(
+      `Invalid ${envName} configuration: unexpected path; only the root Testnet endpoint is permitted.`
+    );
+  }
+
+  const hostname = parsed.hostname.toLowerCase();
+  if (
+    /mainnet|pubnet/i.test(hostname) ||
+    FORBIDDEN_MAINNET_HOSTS.has(hostname) ||
+    !allowedHosts.has(hostname)
+  ) {
+    throw new Error(
+      `Invalid ${envName} configuration: host is not an approved Stellar Testnet endpoint.`
+    );
+  }
+
+  return parsed.origin;
+}
+
 const configuredNetwork = (process.env.ROOK_STELLAR_NETWORK ?? "testnet").toLowerCase();
 const configuredPassphrase = process.env.ROOK_NETWORK_PASSPHRASE || TESTNET_PASSPHRASE;
-const configuredRpcUrl = process.env.ROOK_RPC_URL || TESTNET_RPC_URL;
-if (
-  configuredNetwork !== "testnet" ||
-  configuredPassphrase !== TESTNET_PASSPHRASE ||
-  /mainnet|pubnet/i.test(configuredRpcUrl)
-) {
+const configuredRpcUrl = validateStellarTestnetUrl(
+  "ROOK_RPC_URL",
+  process.env.ROOK_RPC_URL === undefined ? TESTNET_RPC_URL : process.env.ROOK_RPC_URL,
+  ALLOWED_TESTNET_RPC_HOSTS
+);
+const configuredHorizonUrl = validateStellarTestnetUrl(
+  "ROOK_HORIZON_URL",
+  process.env.ROOK_HORIZON_URL === undefined ? TESTNET_HORIZON_URL : process.env.ROOK_HORIZON_URL,
+  ALLOWED_TESTNET_HORIZON_HOSTS
+);
+const configuredFriendbotUrl = validateStellarTestnetUrl(
+  "ROOK_FRIENDBOT_URL",
+  process.env.ROOK_FRIENDBOT_URL === undefined
+    ? TESTNET_FRIENDBOT_URL
+    : process.env.ROOK_FRIENDBOT_URL,
+  ALLOWED_TESTNET_FRIENDBOT_HOSTS
+);
+if (configuredNetwork !== "testnet" || configuredPassphrase !== TESTNET_PASSPHRASE) {
   throw new Error(
     `ROOK M3 server strictly requires Stellar Testnet; refusing mainnet/non-testnet configuration`
   );
@@ -372,8 +471,8 @@ export const ROOK_SERVER_CONFIG = {
   network: "testnet" as const,
   networkPassphrase: configuredPassphrase,
   rpcUrl: configuredRpcUrl,
-  horizonUrl: process.env.ROOK_HORIZON_URL || TESTNET_HORIZON_URL,
-  friendbotUrl: process.env.ROOK_FRIENDBOT_URL || TESTNET_FRIENDBOT_URL,
+  horizonUrl: configuredHorizonUrl,
+  friendbotUrl: configuredFriendbotUrl,
   port: resolvedPort,
   corsOrigins: resolvedCorsOrigins,
   trustProxy: resolvedTrustProxy,

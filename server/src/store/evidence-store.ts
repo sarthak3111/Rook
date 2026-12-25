@@ -5,18 +5,57 @@ import type { ActivityRecord, StructuredAttackEvidence } from "../types/api.js";
 
 const EVIDENCE_FILE = path.join(ROOK_SERVER_CONFIG.dataDir, "attack-evidence.json");
 const ACTIVITY_FILE = path.join(ROOK_SERVER_CONFIG.dataDir, "activity-events.json");
+const EVIDENCE_LABEL = "attack-evidence.json";
+const ACTIVITY_LABEL = "activity-events.json";
 
-function loadJsonArray<T>(filePath: string): T[] {
-  if (!existsSync(filePath)) return [];
+type StoreArrayState<T> =
+  | { kind: "missing"; items: T[] }
+  | { kind: "ok"; items: T[] }
+  | { kind: "corrupted"; items: T[] };
+
+function warnCorruptedStore(storeLabel: string): void {
+  console.warn(
+    `[ROOK store] Corrupted store detected in ${storeLabel}; preserving original file without overwriting.`
+  );
+}
+
+function readStoreArrayState<T>(filePath: string, storeLabel: string): StoreArrayState<T> {
+  if (!existsSync(filePath)) return { kind: "missing", items: [] };
+
+  let raw: string;
   try {
-    const parsed = JSON.parse(readFileSync(filePath, "utf8"));
-    return Array.isArray(parsed) ? (parsed as T[]) : [];
+    raw = readFileSync(filePath, "utf8");
   } catch {
-    return [];
+    throw new StorageUnavailableError(
+      `Runtime evidence storage (${storeLabel}) is unavailable or unreadable.`
+    );
+  }
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    warnCorruptedStore(storeLabel);
+    return { kind: "corrupted", items: [] };
+  }
+
+  if (!Array.isArray(parsed)) {
+    warnCorruptedStore(storeLabel);
+    return { kind: "corrupted", items: [] };
+  }
+
+  return { kind: "ok", items: parsed as T[] };
+}
+
+function assertStoreWritable<T>(state: StoreArrayState<T>, storeLabel: string): void {
+  if (state.kind === "corrupted") {
+    throw new StorageUnavailableError(
+      `Store ${storeLabel} is corrupted; refusing to overwrite existing evidence file.`
+    );
   }
 }
 
-function saveJsonArray<T>(filePath: string, items: T[]): void {
+function saveJsonArray<T>(filePath: string, storeLabel: string, items: T[]): void {
   const tmpPath = `${filePath}.${process.pid}.${Date.now()}.tmp`;
   try {
     mkdirSync(ROOK_SERVER_CONFIG.dataDir, { recursive: true, mode: 0o700 });
@@ -34,7 +73,7 @@ function saveJsonArray<T>(filePath: string, items: T[]): void {
       // Ignore temp cleanup failure
     }
     throw new StorageUnavailableError(
-      "Runtime evidence storage is unavailable or not writable."
+      `Runtime evidence storage (${storeLabel}) is unavailable or not writable.`
     );
   }
 }
@@ -63,12 +102,14 @@ export function formatFullDate(iso: string): string {
 }
 
 export function listAttackEvidence(): StructuredAttackEvidence[] {
-  return loadJsonArray<StructuredAttackEvidence>(EVIDENCE_FILE);
+  return readStoreArrayState<StructuredAttackEvidence>(EVIDENCE_FILE, EVIDENCE_LABEL).items;
 }
 
 export function recordAttackEvidence(ev: StructuredAttackEvidence): void {
-  const existing = loadJsonArray<StructuredAttackEvidence>(EVIDENCE_FILE);
-  saveJsonArray(EVIDENCE_FILE, [ev, ...existing]);
+  const evidenceState = readStoreArrayState<StructuredAttackEvidence>(EVIDENCE_FILE, EVIDENCE_LABEL);
+  const activityState = readStoreArrayState<ActivityRecord>(ACTIVITY_FILE, ACTIVITY_LABEL);
+  assertStoreWritable(evidenceState, EVIDENCE_LABEL);
+  assertStoreWritable(activityState, ACTIVITY_LABEL);
 
   const isBlocked = ev.actualOutcome === "BLOCKED";
   const activity: ActivityRecord = {
@@ -107,19 +148,26 @@ export function recordAttackEvidence(ev: StructuredAttackEvidence): void {
     accountUsed: ev.accountUsed,
   };
 
-  recordActivityEvent(activity);
+  saveJsonArray(EVIDENCE_FILE, EVIDENCE_LABEL, [ev, ...evidenceState.items]);
+  saveJsonArray(ACTIVITY_FILE, ACTIVITY_LABEL, [activity, ...activityState.items]);
 }
 
 export function listActivityEvents(): ActivityRecord[] {
-  return loadJsonArray<ActivityRecord>(ACTIVITY_FILE);
+  return readStoreArrayState<ActivityRecord>(ACTIVITY_FILE, ACTIVITY_LABEL).items;
 }
 
 export function recordActivityEvent(evt: ActivityRecord): void {
-  const existing = loadJsonArray<ActivityRecord>(ACTIVITY_FILE);
-  saveJsonArray(ACTIVITY_FILE, [evt, ...existing]);
+  const state = readStoreArrayState<ActivityRecord>(ACTIVITY_FILE, ACTIVITY_LABEL);
+  assertStoreWritable(state, ACTIVITY_LABEL);
+  saveJsonArray(ACTIVITY_FILE, ACTIVITY_LABEL, [evt, ...state.items]);
 }
 
 export function clearSessionStore(): void {
-  saveJsonArray(EVIDENCE_FILE, []);
-  saveJsonArray(ACTIVITY_FILE, []);
+  const evidenceState = readStoreArrayState<StructuredAttackEvidence>(EVIDENCE_FILE, EVIDENCE_LABEL);
+  const activityState = readStoreArrayState<ActivityRecord>(ACTIVITY_FILE, ACTIVITY_LABEL);
+  assertStoreWritable(evidenceState, EVIDENCE_LABEL);
+  assertStoreWritable(activityState, ACTIVITY_LABEL);
+
+  saveJsonArray(EVIDENCE_FILE, EVIDENCE_LABEL, []);
+  saveJsonArray(ACTIVITY_FILE, ACTIVITY_LABEL, []);
 }
