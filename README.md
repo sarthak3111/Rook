@@ -2,6 +2,8 @@
 
 ## Give agents freedom. Keep control.
 
+🚀 **[LIVE DEMO — Try ROOK](https://rookweb.vercel.app)**
+
 **On-chain security and adversarial testing for AI payment agents on Stellar.**
 
 [![Stellar](https://img.shields.io/badge/Stellar-Soroban-7D00FF?logo=stellar&logoColor=white)](https://stellar.org/)
