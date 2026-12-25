@@ -1,0 +1,12 @@
+{
+  "name": "rook",
+  "version": "0.1.0",
+  "private": true,
+  "engines": {
+    "node": ">=22.12.0"
+  },
+  "scripts": {
+    "build": "npm --prefix spike-ts ci && npm --prefix server ci && npm --prefix server run build",
+    "start": "cd server && node dist/server/src/index.js"
+  }
+}
